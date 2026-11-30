@@ -1,0 +1,12 @@
+{
+  "skillsRoot": "./examples/skills",
+  "hubDir": "./.demo/index",
+  "clients": {
+    "codex": "./.demo/codex/skills",
+    "dsh": "./.demo/dsh/skills"
+  },
+  "instructionTargets": [
+    { "label": "Codex demo", "path": "./.demo/codex/AGENTS.md" },
+    { "label": "DSH demo", "path": "./.demo/dsh/AGENTS.md" }
+  ]
+}

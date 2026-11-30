@@ -9,7 +9,7 @@
       index   扫描技能目录，解析 SKILL.md 的 frontmatter，生成 index.json
       find    按关键词检索索引（给 agent 用，比自己翻目录快）
       sync    把中心库同步进各客户端的 skills 目录，让它们看到同一份
-      doctor  找重复、描述过短、frontmatter 坏掉的技能
+      doctor  核对技能索引、客户端副本及本地文件引用
 
 .EXAMPLE
     .\kb.ps1 index
@@ -28,12 +28,21 @@ param(
     [int]$Top = 10,
     [switch]$Json,
     [switch]$DryRun,
+    [switch]$Fix,
+    [switch]$Optimize,
+    [switch]$Check,
+    [string]$Journal = '',
+    [string]$Project = '',
     [switch]$Prune,
     [switch]$All,
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+$script:DoctorClientsSpecified = $PSBoundParameters.ContainsKey('Clients')
+$explicitRoot = $PSBoundParameters.ContainsKey('Root')
+$explicitHub = $PSBoundParameters.ContainsKey('Hub')
+$script:RepairJournal = $null
 if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
@@ -50,20 +59,31 @@ function Expand-PathTemplate {
     if (-not $Template) { return '' }
     $p = $Template
     if ($p.StartsWith('~')) { $p = $env:USERPROFILE + $p.Substring(1) }
+    # $VAR / ${VAR} 形式（JSON 配置里常用）
+    $p = [regex]::Replace($p, '\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?', {
+        param($m)
+        $v = [Environment]::GetEnvironmentVariable($m.Groups[1].Value)
+        if ($v) { $v } else { $m.Value }
+    })
     $p = [Environment]::ExpandEnvironmentVariables($p)
-    return $p
+    if ($p -match '^(?:\$\{?[A-Za-z_][A-Za-z0-9_]*\}?|%[A-Za-z_][A-Za-z0-9_]*%)(?:[/\\]|$)') { return '' }
+    if (-not [IO.Path]::IsPathRooted($p)) { $p = Join-Path $PSScriptRoot $p }
+    return [IO.Path]::GetFullPath($p)
 }
 
 $script:ConfigPath = Join-Path $PSScriptRoot 'skill-hub.config.json'
 $script:Config = $null
 if (Test-Path -LiteralPath $script:ConfigPath) {
-    try { $script:Config = [System.IO.File]::ReadAllText($script:ConfigPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json } catch { }
+    $script:Config = [IO.File]::ReadAllText($script:ConfigPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
 }
 
 if ($script:Config) {
-    if ($script:Config.hubDir) { $script:Hub = $script:Config.hubDir }
-    if ($script:Config.skillsRoot) { $Root = $script:Config.skillsRoot }
+    if ($script:Config.hubDir -and -not $explicitHub) { $script:Hub = Expand-PathTemplate $script:Config.hubDir }
+    if ($script:Config.skillsRoot -and -not $explicitRoot) { $Root = Expand-PathTemplate $script:Config.skillsRoot }
 }
+if (-not $Root -or -not $script:Hub) { throw '技能库根目录或索引目录的路径变量没有设置。' }
+$Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
+$script:Hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Hub)
 $script:IndexPath = Join-Path $script:Hub 'index.json'
 
 # 客户端 skills 目录
@@ -94,9 +114,11 @@ if ($script:Config -and $script:Config.instructionTargets) {
         $script:InstructionTargets += @{ Label = $x.label; Path = (Expand-PathTemplate $x.path) }
     }
 } else {
+    $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+    $codexHomePath = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
     $script:InstructionTargets = @(
-        @{ Label = 'DSH 全局'; Path = (Join-Path $env:USERPROFILE '.dsh\AGENTS.md') }
-        @{ Label = 'Codex 全局'; Path = (Join-Path $env:USERPROFILE '.codex\AGENTS.md') }
+        @{ Label = 'DSH 全局'; Path = (Join-Path $dshHomePath 'AGENTS.md') }
+        @{ Label = 'Codex 全局'; Path = (Join-Path $codexHomePath 'AGENTS.md') }
     )
 }
 
@@ -116,9 +138,8 @@ function Get-Frontmatter {
     #>
     param([string]$Path)
 
-    $lines = Get-Content -LiteralPath $Path -Encoding UTF8 -TotalCount 120 -ErrorAction SilentlyContinue
-    if (-not $lines -or $lines.Count -eq 0) { return $null }
-    if ($lines[0].Trim() -ne '---') { return @{ Name = ''; Description = ''; Raw = $false } }
+    $lines = @(Get-Content -LiteralPath $Path -Encoding UTF8 -TotalCount 120)
+    if (-not $lines.Count -or $lines[0].Trim() -ne '---') { return @{ Name = ''; Description = ''; Raw = $false } }
 
     $end = -1
     for ($i = 1; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -eq '---') { $end = $i; break } }
@@ -126,11 +147,13 @@ function Get-Frontmatter {
 
     $name = ''
     $desc = ''
+    $hasDescription = $false
     $i = 1
     while ($i -lt $end) {
         $line = $lines[$i]
         if ($line -match '^name:\s*(.+)$') { $name = $Matches[1].Trim().Trim('"', "'"); $i++; continue }
         if ($line -match '^(description|summary|when_to_use):\s*(.*)$') {
+            if ($Matches[1] -eq 'description') { $hasDescription = $true } elseif ($hasDescription) { $i++; continue }
             $first = $Matches[2].Trim()
             if ($first -eq '>' -or $first -eq '|' -or $first -eq '>-' -or $first -eq '|-') {
                 # 块标量：收集后面缩进的行
@@ -155,29 +178,82 @@ function Get-Frontmatter {
         $i++
     }
 
-    return @{ Name = $name; Description = ($desc -replace '\s+', ' ').Trim(); Raw = $true }
+    return @{ Name = $name; Description = ($desc -replace '\s+', ' ').Trim(); Raw = $true; HasDescription = $hasDescription }
 }
 
 # ---------------------------------------------------------------- index
 
+function Get-CenterSkillFiles {
+    param([string]$RootPath = $Root)
+
+    $rootItem = Get-Item -LiteralPath $RootPath -ErrorAction Stop
+    if (-not $rootItem.PSIsContainer) { throw "技能库根目录不可用：$RootPath" }
+    $prefix = $rootItem.FullName.TrimEnd('\') + '\'
+    Get-ChildItem -LiteralPath $rootItem.FullName -Recurse -Filter 'SKILL.md' -File -ErrorAction Stop |
+        Where-Object {
+            $relative = $_.FullName.Substring($prefix.Length)
+            ($relative -split '\\', 2)[0] -notlike '_*'
+        }
+}
+
+function Read-IndexSnapshot {
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.File]::Open($script:IndexPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
+    try { ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
+    finally { $reader.Dispose() }
+}
+
+function Write-IndexSnapshot {
+    param($Index, [string]$ExpectedHash, [switch]$JournalRepair)
+
+    [IO.Directory]::CreateDirectory($script:Hub) | Out-Null
+    $suffix = [guid]::NewGuid().ToString('N')
+    $temporary = "$script:IndexPath.$suffix.tmp"
+    $backup = $null
+    try {
+        $json = ConvertTo-Json -InputObject $Index -Depth 6
+        [IO.File]::WriteAllText($temporary, $json, (New-Object Text.UTF8Encoding($false)))
+        $replace = [IO.File]::Exists($script:IndexPath)
+        if ($JournalRepair) {
+            $replace = [bool]$ExpectedHash
+            if ($replace) {
+                if ((Get-FileHash -LiteralPath $script:IndexPath -Algorithm SHA256).Hash -ne $ExpectedHash) {
+                    throw '索引在体检时已被其他进程更新，请重新运行 doctor。'
+                }
+                $backup = "$script:IndexPath.$suffix.bak"
+            }
+            Add-RepairJournalEntry @{ kind = 'index'; path = $script:IndexPath; backup = $backup; before = $ExpectedHash; after = (Get-FileHash -LiteralPath $temporary).Hash }
+        }
+        if ($replace) {
+            $backupPath = if ($backup) { $backup } else { [System.Management.Automation.Language.NullString]::Value }
+            [IO.File]::Replace($temporary, $script:IndexPath, $backupPath)
+        } else { [IO.File]::Move($temporary, $script:IndexPath) }
+    } finally { [IO.File]::Delete($temporary) }
+    return $backup
+}
+
 function Invoke-Index {
+    param([switch]$DataOnly)
+
     $skills = @()
-    if (-not (Test-Path -LiteralPath $Root)) {
-        Write-Bad "技能库根目录不存在: $Root"; return
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
+        throw "技能库根目录不存在：$Root"
     }
 
-    $files = Get-ChildItem -LiteralPath $Root -Recurse -Filter 'SKILL.md' -File -ErrorAction SilentlyContinue
-    Write-Host "  扫描 $(Split-Path $Root -Leaf) 下的 $($files.Count) 个 SKILL.md"
+    $rootPath = (Get-Item -LiteralPath $Root).FullName.TrimEnd('\')
+    $files = @(Get-CenterSkillFiles)
+    if (-not ($DataOnly -or $Json)) {
+        Write-Host "  扫描 $(Split-Path $Root -Leaf) 下的 $($files.Count) 个 SKILL.md"
+    }
 
     $hashes = @{}
     foreach ($f in $files) {
         $fm = Get-Frontmatter -Path $f.FullName
-        if (-not $fm) { continue }
         $dir = $f.Directory
-        $rel = $dir.FullName.Substring($Root.Length).TrimStart('\')
+        $rel = $dir.FullName.Substring($rootPath.Length).TrimStart('\')
         $parts = $rel.Split('\')
         $category = if ($parts.Count -gt 1) { $parts[0] } else { '(未分类)' }
-        if ($category -like '_*') { continue }   # 存档目录，不算技能
         $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
 
         if (-not $hashes.ContainsKey($hash)) { $hashes[$hash] = New-Object System.Collections.Generic.List[string] }
@@ -236,11 +312,10 @@ function Invoke-Index {
         duplicates  = @($dups)
     }
 
+    if ($DataOnly) { return $index }
     if ($Json) { ConvertTo-Json -InputObject $index -Depth 6; return }
 
-    if (-not (Test-Path -LiteralPath $script:Hub)) { New-Item -ItemType Directory -Path $script:Hub -Force | Out-Null }
-    $json = ConvertTo-Json -InputObject $index -Depth 6
-    [System.IO.File]::WriteAllText($script:IndexPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+    Write-IndexSnapshot -Index $index
 
     Write-H '索引完成'
     Write-Host "  技能: $($skills.Count) 个"
@@ -277,20 +352,24 @@ function Read-Index {
     if (-not (Test-Path -LiteralPath $script:IndexPath)) {
         Write-Bad "索引不存在，先运行：kb.ps1 index"; return $null
     }
-    return [System.IO.File]::ReadAllText($script:IndexPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+    Read-IndexSnapshot
 }
 
 function Invoke-Find {
-    $idx = Read-Index
+    param([string[]]$Terms = $Query, [int]$Limit = $Top, $SearchIndex, [switch]$ReturnObject)
+
+    $idx = if ($SearchIndex) { $SearchIndex } else { Read-Index }
     if (-not $idx) { return }
 
-    $words = @($Query | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ })
+    $words = @($Terms | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ } | Select-Object -Unique)
     if ($words.Count -eq 0) { Write-Bad '用法: kb.ps1 find <关键词...>'; return }
 
     $scored = @()
     foreach ($s in $idx.skills) {
         $score = 0
-        foreach ($w in $words) {
+        foreach ($word in $words) {
+            $w = [System.Management.Automation.WildcardPattern]::Escape($word)
+            if ($s.name -ieq $word) { $score += 20 }
             if ($s.name -like "*$w*") { $score += 10 }
             if ($s.category -like "*$w*") { $score += 4 }
             if ($s.folder -like "*$w*") { $score += 6 }
@@ -304,7 +383,8 @@ function Invoke-Find {
     $kbHits = @()
     foreach ($k in $idx.knowledge) {
         $score = 0
-        foreach ($w in $words) {
+        foreach ($word in $words) {
+            $w = [System.Management.Automation.WildcardPattern]::Escape($word)
             if ($k.id -like "*$w*") { $score += 10 }
             if ($k.desc -like "*$w*") { $score += 3 }
             foreach ($t in $k.topics) { if ($t -like "*$w*") { $score += 2 } }
@@ -312,14 +392,16 @@ function Invoke-Find {
         if ($score -gt 0) { $kbHits += [pscustomobject]@{ Score = $score; KB = $k } }
     }
 
-    $scored = @($scored | Sort-Object Score -Descending | Select-Object -First $Top)
+    $scored = @($scored | Sort-Object @{Expression = 'Score'; Descending = $true}, @{Expression = { $_.Skill.name }}, @{Expression = { $_.Skill.path }} | Select-Object -First $Limit)
 
-    if ($Json) {
-        [pscustomobject]@{
+    if ($Json -or $ReturnObject) {
+        $result = [pscustomobject]@{
             query = ($words -join ' ')
             skills = @($scored | ForEach-Object { $_.Skill })
             knowledge = @($kbHits | ForEach-Object { $_.KB })
-        } | ConvertTo-Json -Depth 5
+        }
+        if ($ReturnObject) { return $result }
+        ConvertTo-Json -InputObject $result -Depth 5
         return
     }
 
@@ -383,7 +465,7 @@ function Invoke-Sync {
 
     # 先生成路由器技能
     $routerDir = Join-Path $script:Hub 'skill-hub'
-    if (-not $DryRun) { Write-Router -Index $idx -Dir $routerDir }
+    if (-not $DryRun) { Write-Router -Dir $routerDir }
 
     $wanted = [ordered]@{}
     if ($All) {
@@ -436,141 +518,256 @@ function Invoke-Sync {
     Write-Dim 'skill-hub 现在出现在各客户端的技能列表里；它会让 agent 先检索再动手。'
     if (-not $All) { Write-Dim '想让客户端直接看到全部技能，用：kb.ps1 sync -All' }
 }
+function Get-RouterInstructions {
+    param([switch]$NativeProject)
+
+    $projectLine = if ($NativeProject) { '项目技能从 `.agents/skills` 发现。优先选择这里的匹配技能，读完正文后再应用。同名或多个候选时，根据完整路径和任务范围选择。原生搜索可用时先查；若结果未包含项目的相关技能，再查下方索引。' + "`n`n" }
+    $scriptArgument = "'" + $PSCommandPath.Replace("'", "''") + "'"
+    $hubArgument = "'" + $script:Hub.Replace("'", "''") + "'"
+    @"
+## 本机技能库：先检索，再用
+
+收到适合复用技能的任务时，若已连接 skill_hub MCP，先调用 search_skills 查询配置的技能库，再用 read_skill 打开最合适的结果。
+
+${projectLine}收到新对话的第一个实际任务时，按任务决定要不要查技能。会议纪要、行动项、文档加工、代码审查、发布检查、排错和设计都先查。用户点名技能时优先读取该技能；其他适用任务先提取两三个具体关键词，把检索作为第一步：
+
+``````powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument find '具体关键词' -Hub $hubArgument -Top 5
+``````
+
+把“具体关键词”换成任务术语。核对命中的候选属于这个项目的技能目录或上方配置的索引。根据候选简介读取最相关的 SKILL.md，并在当前回复或交付物中使用适用步骤。候选接近时，增加能区分它们的任务关键词。无匹配就继续完成任务。问候、简单计算和闲聊可直接回答。终端不可用时，可用普通文件工具读取 ``$script:IndexPath`` 并按关键词查找，再读取匹配的 SKILL.md。
+"@
+}
+
 function Write-Router {
-    param($Index, [string]$Dir)
+    param([string]$Dir)
+
     if (-not (Test-Path -LiteralPath $Dir)) { New-Item -ItemType Directory -Path $Dir -Force | Out-Null }
+    $header = @'
+---
+name: skill-hub
+description: Search the configured local skill library before reusable workflows, such as document work, code review, troubleshooting, or design. 本机技能检索与工作流导航。
+---
 
-    $byCat = $Index.skills | Where-Object { $_.category -notlike '_*' } | Group-Object category | Sort-Object Name
-    $lines = @()
-    $lines += '---'
-    $lines += 'name: skill-hub'
-    $lines += 'description: 本机技能库与知识库的总入口。当任务涉及 PPT/Word/Excel/PDF、图片与素材、微信小程序、桌面应用与桌宠、本地网页工具、翻译与双语文档、游戏、网站与部署、设计与创意、MV 与音乐视频、GitHub 发布、代码审查、技术选型、知识库检索时，先用本技能检索，再决定用哪个具体技能。也可以用它回答"我有哪些技能"。'
-    $lines += '---'
-    $lines += ''
-    $lines += '# 技能库导航'
-    $lines += ''
-    $lines += "本机有 $($Index.skillCount) 个技能，按 $($byCat.Count) 个分类组织，索引在 ``$script:IndexPath``。"
-    $lines += ''
-    $lines += '## 怎么用（重要）'
-    $lines += ''
-    $lines += '**不要凭记忆猜有没有某个技能。** 先检索：'
-    $lines += ''
-    $lines += '```powershell'
-    $lines += 'powershell -NoProfile -ExecutionPolicy Bypass -File <HUB>\skill-hub.ps1 find "关键词"'
-    $lines += '```'
-    $lines += ''
-    $lines += '命中后读 `SKILL.md` 再动手。没命中就换个说法再试，或用 `kb.ps1 list` 看全量。'
-    $lines += ''
-    $lines += '## 分类概览'
-    $lines += ''
-    foreach ($g in $byCat) {
-        $names = ($g.Group | Sort-Object name | Select-Object -First 12 | ForEach-Object { $_.name }) -join '、'
-        $more = if ($g.Count -gt 12) { " 等 $($g.Count) 个" } else { '' }
-        $lines += "- **$($g.Name)**：$names$more"
-    }
-    if ($Index.knowledge.Count -gt 0) {
-        $lines += ''
-        $lines += '## 知识库'
-        $lines += ''
-        foreach ($k in $Index.knowledge) {
-            $lines += "- **$($k.id)**（$($k.docs) 篇）：$($k.desc)"
-            $lines += "  - 路径：``$($k.path)``"
-        }
-    }
-    $lines += ''
-    $lines += '## 新增技能'
-    $lines += ''
-    $lines += "放到对应分类目录下（``$Root\<分类>\<技能名>\SKILL.md``），然后重跑 ``skill-hub.ps1 index``。"
-    $lines += '各客户端通过 `kb.ps1 sync` 拿到同一份，不需要手工复制。'
-
-    [System.IO.File]::WriteAllText((Join-Path $Dir 'SKILL.md'), ($lines -join "`r`n"), (New-Object System.Text.UTF8Encoding($true)))
+'@
+    [IO.File]::WriteAllText((Join-Path $Dir 'SKILL.md'), $header + "`n" + (Get-RouterInstructions) + "`n", (New-Object System.Text.UTF8Encoding($false)))
 }
 
 # ---------------------------------------------------------------- install
 
-function Get-RouterBlock {
-    param($Index)
-    $byCat = $Index.skills | Where-Object { $_.category -notlike '_*' } | Group-Object category | Sort-Object Name
-    $catLines = @()
-    foreach ($g in $byCat) {
-        $catLines += "- $($g.Name)（$($g.Count) 个）"
-    }
-    $kbLine = ''
-    if ($Index.knowledge.Count -gt 0) {
-        $k = $Index.knowledge | Select-Object -First 1
-        $kbLine = "- 知识库 $($k.id)（$($k.docs) 篇）：``$($k.path)``"
-    }
-
-    $lines = @()
-    $lines += "<!-- SKILL-HUB:BEGIN 由 skill-hub 生成，重新运行 install 会覆盖这一段 -->"
-    $lines += '## 本机技能库：先检索，再用'
-    $lines += ''
-    $lines += "本机有 $($Index.skillCount) 个技能，索引在 ``$script:IndexPath``。"
-    $lines += '**不要凭记忆猜某个能力有没有，也不要自己现写一套流程。** 动手前先检索：'
-    $lines += ''
-    $lines += '```powershell'
-    $lines += 'powershell -NoProfile -ExecutionPolicy Bypass -File <HUB>\skill-hub.ps1 find "关键词"'
-    $lines += '```'
-    $lines += ''
-    $lines += '命中后读它给出的 `SKILL.md` 再执行。没命中就换个说法重试，或 `kb.ps1 list` 看全量。'
-    $lines += ''
-    $lines += '覆盖范围：'
-    $lines += $catLines
-    if ($kbLine) { $lines += $kbLine }
-    $lines += ''
-    $lines += "新增技能放到 `\<分类>\<技能名>\SKILL.md`，然后跑 `skill-hub.ps1 index`。"
-    $lines += '<!-- SKILL-HUB:END -->'
-    return ($lines -join "`n")
-}
-
 function Set-MarkedBlock {
-    param([string]$FilePath, [string]$Block, [string]$Label)
+    param([string]$FilePath, [string]$Block, [string]$Label, [switch]$ValidateOnly)
+
     $begin = '<!-- SKILL-HUB:BEGIN'
     $end = '<!-- SKILL-HUB:END -->'
-
+    $present = Test-Path -LiteralPath $FilePath -PathType Leaf
+    $encoding = New-Object System.Text.UTF8Encoding($false, $true)
     $existing = ''
-    if (Test-Path -LiteralPath $FilePath) { $existing = [System.IO.File]::ReadAllText($FilePath, [System.Text.Encoding]::UTF8) }
-
-    if ($existing -match [regex]::Escape($begin)) {
-        $pattern = '(?s)' + [regex]::Escape($begin) + '.*?' + [regex]::Escape($end)
-        $updated = [regex]::Replace($existing, $pattern, [System.Text.RegularExpressions.MatchEvaluator] { param($m) $Block })
-        if ($DryRun) { Write-Dim "[$Label] 会替换已有的块" ; return }
-        [System.IO.File]::WriteAllText($FilePath, $updated, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Ok "[$Label] 已更新（替换旧块）"
-    } else {
-        $newText = if ([string]::IsNullOrWhiteSpace($existing)) { $Block } else { $existing.TrimEnd() + "`n`n" + $Block + "`n" }
-        if ($DryRun) { Write-Dim "[$Label] 会追加到 $FilePath" ; return }
-        $dir = Split-Path $FilePath -Parent
-        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
-        [System.IO.File]::WriteAllText($FilePath, $newText, (New-Object System.Text.UTF8Encoding($false)))
-        Write-Ok "[$Label] 已写入 $FilePath"
+    if ($present) {
+        $item = Get-Item -LiteralPath $FilePath -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "[$Label] 规则文件是链接，请配置真实目标：$FilePath" }
+        $bytes = [IO.File]::ReadAllBytes($FilePath)
+        $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
+        $encoding = New-Object System.Text.UTF8Encoding($bom, $true)
+        $offset = if ($bom) { 3 } else { 0 }
+        try { $existing = $encoding.GetString($bytes, $offset, $bytes.Length - $offset) }
+        catch { throw "[$Label] 规则文件需要使用 UTF-8：$FilePath" }
     }
+    $newline = if ($existing.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $blockForFile = $Block.Replace("`r`n", "`n").Replace("`n", $newline)
+    $matchesFound = [regex]::Matches($existing, '(?ms)^' + [regex]::Escape($begin) + '[^\r\n]*\r?\n.*?^' + [regex]::Escape($end) + '(?=\r?$)')
+    $beginCount = [regex]::Matches($existing, [regex]::Escape($begin)).Count
+    $endCount = [regex]::Matches($existing, [regex]::Escape($end)).Count
+    if ($beginCount -ne $endCount -or $beginCount -gt 1 -or $beginCount -ne $matchesFound.Count) {
+        throw "[$Label] 已有不完整或重复的 skill-hub 标记：$FilePath"
+    }
+    $updated = if ($matchesFound.Count) {
+        $m = $matchesFound[0]
+        $existing.Substring(0, $m.Index) + $blockForFile + $existing.Substring($m.Index + $m.Length)
+    } elseif ($existing.Length) {
+        $existing + $newline + $newline + $blockForFile + $newline
+    } else {
+        $blockForFile + $newline
+    }
+    if ($ValidateOnly) { return }
+    if ($updated -ceq $existing) { Write-Ok "[$Label] 已是最新：$FilePath"; return }
+    if ($DryRun) { Write-Dim "[$Label] 计划写入：$FilePath"; return }
+
+    $dir = Split-Path -Parent $FilePath
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $temporary = "$FilePath.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($temporary, $updated, $encoding)
+        if ($present) {
+            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($FilePath)) -cne [Convert]::ToBase64String($bytes)) {
+                throw "[$Label] 规则文件刚被其他进程修改：$FilePath"
+            }
+            [IO.File]::Replace($temporary, $FilePath, "$FilePath.skill-hub-$([guid]::NewGuid().ToString('N')).bak")
+        } else { [IO.File]::Move($temporary, $FilePath) }
+    } finally {
+        [IO.File]::Delete($temporary)
+    }
+    Write-Ok "[$Label] 已写入：$FilePath"
+}
+
+function Get-ProjectSkillDirectory {
+    param([string]$ProjectPath)
+
+    $root = Get-Item -LiteralPath $ProjectPath -ErrorAction Stop
+    if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "项目路径必须是普通目录：$ProjectPath"
+    }
+    $agents = Join-Path $root.FullName '.agents'
+    $skills = Join-Path $agents 'skills'
+    foreach ($dir in @($agents, $skills)) {
+        $item = Get-Item -LiteralPath $dir -Force -ErrorAction SilentlyContinue
+        if ($item -and (-not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            throw "项目技能目录必须是普通目录：$dir"
+        }
+    }
+    return $skills
+}
+
+function Get-ProjectSkillLinks {
+    param($Index, [string]$Destination)
+
+    $existingLinks = @{}
+    if (Test-Path -LiteralPath $Destination -PathType Container) {
+        foreach ($item in (Get-ChildItem -LiteralPath $Destination -Force)) { $existingLinks[$item.Name] = $item }
+    }
+
+    $sourcePrefix = [IO.Path]::GetFullPath($Index.root).TrimEnd('\') + '\'
+    foreach ($group in ($Index.skills | Group-Object name | Sort-Object Name)) {
+        $name = $group.Name
+        $entry = [ordered]@{ name = $name; path = $null; source = $null; actualSource = $null; status = $null; action = $null; error = $null }
+        if ($name.Length -gt 64 -or $name -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$') {
+            $entry.status = 'invalid-name'
+        } else {
+            $entry.path = Join-Path $Destination $name
+            $existing = $existingLinks[$name]
+            if ($existing) { $entry.actualSource = @($existing.Target)[0] }
+            $existingLinks.Remove($name)
+            if ($group.Count -ne 1) {
+                $entry.status = 'duplicate-source'
+            } else {
+                $source = [IO.Path]::GetFullPath($group.Group[0].path)
+                $entry.source = $source
+                if (-not ($source.TrimEnd('\') + '\').StartsWith($sourcePrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                    ($Destination + '\').StartsWith($source.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase) -or
+                    -not (Test-Path -LiteralPath (Join-Path $source 'SKILL.md') -PathType Leaf)) {
+                    $entry.status = 'source-missing'
+                } elseif (-not $existing) {
+                    $entry.status = 'missing'
+                } elseif ($existing.LinkType -eq 'Junction' -and @($existing.Target) -contains $source) {
+                    $entry.status = 'linked'
+                } elseif ($existing.LinkType -eq 'Junction' -and -not (Test-Path -LiteralPath (Join-Path $entry.path 'SKILL.md') -PathType Leaf)) {
+                    $entry.status = 'broken-link'
+                } else { $entry.status = 'conflict' }
+            }
+        }
+        [pscustomobject]$entry
+    }
+    foreach ($item in ($existingLinks.Values | Sort-Object Name)) {
+        [pscustomobject]@{
+            name = $item.Name; path = $item.FullName; source = $null; actualSource = @($item.Target)[0]; status = 'project-only'; action = $null; error = $null
+        }
+    }
+}
+
+function Connect-ProjectSkillLinks {
+    param([object[]]$Links, [string]$Destination)
+
+    foreach ($link in ($Links | Where-Object status -eq 'missing')) {
+        if ($DryRun) { $link.action = 'planned'; continue }
+        try {
+            [IO.Directory]::CreateDirectory($Destination) | Out-Null
+            [void](New-Item -ItemType Junction -Path $link.path -Target $link.source -ErrorAction Stop)
+            try {
+                Add-RepairJournalEntry @{ kind = 'project-link'; path = $link.path; source = $link.source; directory = $Destination }
+            } catch {
+                $created = Get-Item -LiteralPath $link.path -Force
+                if ($created.LinkType -eq 'Junction' -and @($created.Target) -contains $link.source) {
+                    [IO.Directory]::Delete($created.FullName, $false)
+                }
+                throw
+            }
+            $link.status = 'linked'
+            $link.actualSource = $link.source
+            $link.action = 'connected'
+        } catch {
+            $link.action = 'failed'
+            $link.error = $_.Exception.Message
+        }
+    }
+}
+
+function Write-ProjectSkillLinks {
+    param([object[]]$Links)
+
+    $labels = @{
+        linked = '已连接'; missing = '缺少联接'; conflict = '同名位置已有其他文件或目录'; 'project-only' = '仅存在于项目'
+        'source-missing' = '来源不可用'; 'duplicate-source' = '索引有多个同名来源'; 'invalid-name' = '名称不兼容'; 'broken-link' = '已有联接失效'
+    }
+    foreach ($item in $Links) {
+        $label = switch ($item.action) { 'planned' { '计划连接' }; 'failed' { '连接失败' }; default { $labels[$item.status] } }
+        Write-Host "  [$label] $($item.name)"
+        if ($item.status -ne 'linked' -and $item.path) { Write-Dim $item.path }
+        if ($item.source -and ($item.action -or $item.status -ne 'linked')) { Write-Dim "索引来源：$($item.source)" }
+        if ($item.actualSource -and $item.actualSource -ne $item.source) { Write-Dim "当前联接：$($item.actualSource)" }
+        if ($item.error) { Write-Bad $item.error }
+    }
+    if ($script:RepairJournal) { Write-Dim "修复日志：$script:RepairJournal" }
+}
+
+function Invoke-ProjectDoctor {
+    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
+    $index = Read-IndexSnapshot
+    $destination = Get-ProjectSkillDirectory -ProjectPath $Project
+    $links = @(Get-ProjectSkillLinks -Index $index -Destination $destination)
+    $filter = ($Query -join ' ').Trim()
+    if ($filter) { $links = @($links | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
+    if ($Fix) { Connect-ProjectSkillLinks -Links $links -Destination $destination }
+    if ($Json) {
+        ConvertTo-Json -InputObject ([pscustomobject]@{ directory = $destination; links = $links; journal = $script:RepairJournal }) -Depth 5
+    } else {
+        Write-H '项目技能联接'
+        Write-ProjectSkillLinks -Links $links
+    }
+    $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict'))
+    if ($links.action -contains 'failed' -or ($Check -and $projectErrors.Count)) { exit 1 }
 }
 
 function Invoke-Install {
     $idx = Read-Index
-    if (-not $idx) { return }
-    Write-H "安装路由器指令（$($idx.skillCount) 个技能）"
-
-    $block = Get-RouterBlock -Index $idx
-    $targets = @()
-    foreach ($x in $script:InstructionTargets) {
-        if ($x.Path) { $targets += $x }
+    if (-not $idx) { throw '请先运行 index。' }
+    Write-H "安装启动规则（$($idx.skillCount) 个技能）"
+    $native = [bool]$Project
+    $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject:$native) + "`n" + '<!-- SKILL-HUB:END -->'
+    $targets = $script:InstructionTargets
+    if ($native) {
+        $destination = Get-ProjectSkillDirectory -ProjectPath $Project
+        $projectRoot = Split-Path -Parent (Split-Path -Parent $destination)
+        $targets = @(@{ Label = '项目启动规则'; Path = (Join-Path $projectRoot 'AGENTS.md') })
     }
-
-
-
-    foreach ($t in $targets) {
-        Set-MarkedBlock -FilePath $t.Path -Block $block -Label $t.Label
-    }
-
-    Write-Host ''
-    if ($DryRun) { Write-No 'DryRun：没有写入' }
-    else {
-        Write-Ok '完成。新开的会话就会带上这段说明。'
-        Write-Dim '想撤销：把对应文件里 SKILL-HUB:BEGIN 到 END 之间删掉。'
+    foreach ($target in $targets) {
+        if (-not $target.Path) { Write-No "[$($target.Label)] 路径未配置"; continue }
+        $path = $target.Path
+        if ((Split-Path -Leaf $path) -ieq 'AGENTS.md') {
+            $override = Join-Path (Split-Path -Parent $path) 'AGENTS.override.md'
+            if ((Test-Path -LiteralPath $override -PathType Leaf) -and (Get-Item -LiteralPath $override).Length -gt 0 -and
+                -not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($override))) { $path = $override }
+        }
+        if ($native) {
+            Set-MarkedBlock -FilePath $path -Block $block -Label $target.Label -ValidateOnly
+            $links = @(Get-ProjectSkillLinks -Index $idx -Destination $destination)
+            Connect-ProjectSkillLinks -Links $links -Destination $destination
+            Write-ProjectSkillLinks -Links $links
+            if ($links.action -contains 'failed') { exit 1 }
+        }
+        Set-MarkedBlock -FilePath $path -Block $block -Label $target.Label
     }
 }
+
 # ---------------------------------------------------------------- adopt
 
 function Get-SuggestCategory {
@@ -652,43 +849,594 @@ function Invoke-Adopt {
 }
 # ---------------------------------------------------------------- doctor
 
+function Get-DoctorClientEntries {
+    param([string]$Directory, [switch]$RootDirectory)
+
+    foreach ($folder in (Get-ChildItem -LiteralPath $Directory -Directory -Force -ErrorAction Stop)) {
+        if ($folder.Name -in @('.git', 'node_modules')) { continue }
+        $entry = Join-Path $folder.FullName 'SKILL.md'
+        $isLink = $folder.LinkType -in @('Junction', 'SymbolicLink')
+        $sourceFolder = $folder.FullName
+        if ($isLink -and $folder.Target) {
+            $sourceFolder = @($folder.Target)[0]
+            if (-not [IO.Path]::IsPathRooted($sourceFolder)) {
+                $sourceFolder = Join-Path $Directory $sourceFolder
+            }
+        }
+        if (Test-Path -LiteralPath $entry -PathType Leaf) {
+            [pscustomobject]@{ Path = $entry; Source = [IO.Path]::GetFullPath((Join-Path $sourceFolder 'SKILL.md')); Status = 'ok' }
+        } elseif ($isLink) {
+            $status = if ($folder.Target -and (Test-Path -LiteralPath $sourceFolder -PathType Container)) { 'missing-entry' } else { 'broken-link' }
+            [pscustomobject]@{ Path = $entry; Source = $sourceFolder; Status = $status }
+        } elseif ($RootDirectory -or $folder.Name -notlike '.*') {
+            Get-DoctorClientEntries -Directory $folder.FullName
+        }
+    }
+}
+
+function New-DoctorFinding {
+    param($Code, $Name, $Path, $Detail, $Line = $null, $Severity = '')
+
+    if (-not $Severity) {
+        $Severity = if ($Code -in @('short-description','nonportable-name','long-skill','overlapping-descriptions')) { 'advice' }
+        elseif ($Code -in @('same-name','client-route-collision','identical-index-content')) { 'review' }
+        else { 'error' }
+    }
+    [pscustomobject]@{ code = $Code; severity = $Severity; name = $Name; path = $Path; detail = $Detail; line = $Line }
+}
+
+function Get-DoctorReferences {
+    param([string]$Path, [string]$Name)
+
+    $folder = Split-Path -Parent $Path
+    $lineNumber = 0
+    $fence = ''
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        $lineNumber++
+        if ($line -match '^ {0,3}(`{3,}|~{3,})(.*)$') {
+            $marker = $Matches[1]
+            if (-not $fence) { $fence = $marker }
+            elseif ($marker[0] -eq $fence[0] -and $marker.Length -ge $fence.Length -and -not $Matches[2].Trim()) { $fence = '' }
+            continue
+        }
+        if ($fence) { continue }
+
+        $inlinePattern = '(`+)([^`]+)\1'
+        $plainLine = [regex]::Replace($line, $inlinePattern, '')
+        $linkTargets = @{}
+        $targets = @(
+            foreach ($link in [regex]::Matches($plainLine, '\]\(\s*(?:<([^>]+)>|([^\s)]+))(?=\s|\))')) {
+                $value = if ($link.Groups[1].Success) { $link.Groups[1].Value } else { $link.Groups[2].Value }
+                $linkTargets[$value] = $true
+                $value
+            }
+            foreach ($inline in [regex]::Matches($line, $inlinePattern)) {
+                $value = $inline.Groups[2].Value.Trim()
+                if ($value -match '^(?:\.{1,2}|scripts|references|assets|agents|prompts)[/\\]' -and
+                    $value -match '\.[\w-]+$' -and $value -notmatch '\s+-') { $value }
+            }
+        )
+        foreach ($target in ($targets | Sort-Object -Unique)) {
+            $relative = [uri]::UnescapeDataString(($target -split '[#?]', 2)[0])
+            if (-not $relative -or $relative -match '^([/\\~]|[A-Za-z][\w+.-]*:)' -or
+                $relative -match '[<>:"|*?${}]') { continue }
+            if (-not (Test-Path -LiteralPath (Join-Path $folder $relative))) {
+                $level = if ($linkTargets.ContainsKey($target)) { 'error' } else { 'review' }
+                New-DoctorFinding 'missing-reference' $Name $Path $relative $lineNumber $level
+            }
+        }
+    }
+}
+
+function Add-RepairJournalEntry {
+    param($Record)
+
+    if (-not $script:RepairJournal) {
+        [IO.Directory]::CreateDirectory($script:Hub) | Out-Null
+        $script:RepairJournal = Join-Path $script:Hub "repair-$([guid]::NewGuid().ToString('N')).jsonl"
+    }
+    [IO.File]::AppendAllText($script:RepairJournal, ($Record | ConvertTo-Json -Depth 3 -Compress) + "`n", (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Invoke-Rollback {
+    if (-not $Journal -or -not (Test-Path -LiteralPath $Journal -PathType Leaf)) { throw '请提供 doctor 输出的 -Journal 路径。' }
+    $raw = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $Journal).Path, [Text.Encoding]::UTF8)
+    $lines = $raw -split "`n"
+    $records = @(
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            if (-not $lines[$i].Trim()) { continue }
+            try { ConvertFrom-Json -InputObject $lines[$i] }
+            catch {
+                # No action is attempted before its newline-terminated journal entry is written.
+                if ($i -ne $lines.Count - 1 -or $raw.EndsWith("`n")) { throw }
+            }
+        }
+    )
+    [Array]::Reverse($records)
+    $outcomes = @(
+        foreach ($entry in $records) {
+            $status = 'skipped'
+            $detail = '已恢复、未执行，或当前文件已变更。'
+            try {
+                if ($Project -and $entry.kind -ne 'project-link') { throw '此日志包含非项目操作，请使用对应的回滚方式。' }
+                switch ($entry.kind) {
+                    'project-link' {
+                        if (-not $Project) { throw '请用 -Project 指定原来的项目目录。' }
+                        $destination = Get-ProjectSkillDirectory -ProjectPath $Project
+                        $name = Split-Path -Leaf $entry.path
+                        if ($entry.directory -ine $destination -or $name -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$' -or
+                            $entry.path -ine (Join-Path $destination $name) -or -not [IO.Path]::IsPathRooted([string]$entry.source)) {
+                            throw '日志中的联接路径与项目不符。'
+                        }
+                        $item = Get-Item -LiteralPath $entry.path -Force -ErrorAction SilentlyContinue
+                        if (-not $item -or $item.LinkType -ne 'Junction' -or $entry.source -notin @($item.Target)) { break }
+                        if (-not $DryRun) { [IO.Directory]::Delete($item.FullName, $false) }
+                        $status = if ($DryRun) { 'planned' } else { 'restored' }
+                        $detail = '仅撤回项目联接。'
+                    }
+                    'index' {
+                        if ($entry.path -ine $script:IndexPath) { throw '日志中的索引不属于当前技能库。' }
+                        if (-not (Test-Path -LiteralPath $entry.path -PathType Leaf) -or
+                            (Get-FileHash -LiteralPath $entry.path).Hash -ne $entry.after) { break }
+                        if ($entry.before) {
+                            $pattern = '^' + [regex]::Escape($script:IndexPath) + '\.[a-f0-9]{32}\.bak$'
+                            if ($entry.backup -notmatch $pattern -or -not (Test-Path -LiteralPath $entry.backup -PathType Leaf) -or
+                                (Get-FileHash -LiteralPath $entry.backup).Hash -ne $entry.before) { throw '索引备份路径或内容无法核对。' }
+                        }
+                        $stash = "$script:IndexPath.$([guid]::NewGuid().ToString('N')).rollback"
+                        if (-not $DryRun) {
+                            if ($entry.before) {
+                                $copy = "$stash.tmp"
+                                try {
+                                    [IO.File]::Copy($entry.backup, $copy)
+                                    [IO.File]::Replace($copy, $entry.path, $stash)
+                                } finally { [IO.File]::Delete($copy) }
+                            } else { [IO.File]::Move($entry.path, $stash) }
+                        }
+                        $status = if ($DryRun) { 'planned' } else { 'restored' }
+                        $detail = if ($DryRun) { '恢复修复前的索引状态。' } else { "修复后的索引保留在 $stash" }
+                    }
+                    'archive' {
+                        if (-not $script:ClientDirs.ContainsKey($entry.client)) { throw '日志中的客户端未配置。' }
+                        $root = Get-Item -LiteralPath $script:ClientDirs[$entry.client] -Force
+                        $name = Split-Path -Leaf $entry.path
+                        $archiveRoot = Join-Path $root.Parent.FullName ('skill-hub-backups-' + $root.Name)
+                        $expected = Join-Path $archiveRoot $name
+                        if (-not $root.PSIsContainer -or ($root.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            $name -notmatch '\.bak-\d{8}$' -or $entry.path -ine (Join-Path $root.FullName $name) -or
+                            $entry.backup -ine $expected) { throw '日志中的归档路径与配置不符。' }
+                        if ((Test-Path -LiteralPath $entry.path) -or -not (Test-Path -LiteralPath $expected -PathType Container)) { break }
+                        $parent = Get-Item -LiteralPath $archiveRoot -Force
+                        $backup = Get-Item -LiteralPath $expected -Force
+                        if (($parent.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($backup.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            (Get-FileHash -LiteralPath (Join-Path $expected 'SKILL.md')).Hash -ne $entry.before) { throw '归档位置或技能内容已变更。' }
+                        if (-not $DryRun) { [IO.Directory]::Move($expected, $entry.path) }
+                        $status = if ($DryRun) { 'planned' } else { 'restored' }
+                        $detail = $expected
+                    }
+                    default { throw '日志包含未知操作。' }
+                }
+            } catch {
+                $status = 'failed'
+                $detail = $_.Exception.Message
+            }
+            [pscustomobject]@{ kind = $entry.kind; path = $entry.path; status = $status; detail = $detail }
+        }
+    )
+    if ($Json) { ConvertTo-Json -InputObject ([pscustomobject]@{ journal = $Journal; outcomes = $outcomes }) -Depth 4 }
+    else {
+        foreach ($item in $outcomes) { Write-Host "[$($item.status)] $($item.path) $($item.detail)" }
+    }
+    if ($outcomes.status -contains 'failed') { exit 1 }
+}
+
+function Invoke-DoctorRepair {
+    param([string[]]$ClientNames, [string]$Filter)
+
+    foreach ($client in ($ClientNames | Select-Object -Unique)) {
+        $configured = $script:ClientDirs[$client]
+        if (-not $configured -or -not (Test-Path -LiteralPath $configured -PathType Container)) { continue }
+        $rootItem = Get-Item -LiteralPath $configured -Force
+        if ($rootItem.Attributes -band [IO.FileAttributes]::ReparsePoint -or -not $rootItem.Parent) { continue }
+        $root = $rootItem.FullName
+        $archive = Join-Path $rootItem.Parent.FullName ('skill-hub-backups-' + $rootItem.Name)
+        $scanRoots = @($script:ClientDirs.Values) + @($Root)
+        $archivePrefix = $archive.TrimEnd('\') + '\'
+        if ($scanRoots | Where-Object {
+            if ($_) {
+                $scanPrefix = [IO.Path]::GetFullPath($_).TrimEnd('\') + '\'
+                $archivePrefix.StartsWith($scanPrefix, [StringComparison]::OrdinalIgnoreCase) -or
+                    $scanPrefix.StartsWith($archivePrefix, [StringComparison]::OrdinalIgnoreCase)
+            }
+        }) { continue }
+        $archiveItem = Get-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+        if ($archiveItem -and (-not $archiveItem.PSIsContainer -or ($archiveItem.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+            [pscustomobject]@{ client = $client; name = $null; from = $root; to = $archive; status = 'failed'; error = '归档位置不是可用的普通目录。' }
+            continue
+        }
+
+        foreach ($backup in (Get-ChildItem -LiteralPath $root -Directory -Force)) {
+            if ($backup.Name -notmatch '^(.+)\.bak-\d{8}$' -or ($backup.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $currentPath = Join-Path (Join-Path $root $Matches[1]) 'SKILL.md'
+            $backupPath = Join-Path $backup.FullName 'SKILL.md'
+            if (-not (Test-Path -LiteralPath $backupPath -PathType Leaf) -or -not (Test-Path -LiteralPath $currentPath -PathType Leaf)) { continue }
+            $old = Get-Frontmatter -Path $backupPath
+            $current = Get-Frontmatter -Path $currentPath
+            if (-not $old.Name -or $old.Name -ne $current.Name) { continue }
+            if ($Filter -and $old.Name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+
+            $destination = Join-Path $archive $backup.Name
+            $message = $null
+            $status = if (Test-Path -LiteralPath $destination) { 'destination-exists' } elseif ($DryRun) { 'planned' } else {
+                try {
+                    [IO.Directory]::CreateDirectory($archive) | Out-Null
+                    Add-RepairJournalEntry @{ kind = 'archive'; client = $client; path = $backup.FullName; backup = $destination; before = (Get-FileHash -LiteralPath $backupPath).Hash }
+                    [IO.Directory]::Move($backup.FullName, $destination)
+                    'archived'
+                } catch {
+                    $message = $_.Exception.Message
+                    'failed'
+                }
+            }
+            [pscustomobject]@{ client = $client; name = $old.Name; from = $backup.FullName; to = $destination; status = $status; error = $message }
+        }
+    }
+}
+
+function Get-DoctorIndexDrift {
+    param($Index)
+
+    $indexed = @{}
+    foreach ($skill in $Index.skills) { $indexed[(Join-Path $skill.path 'SKILL.md')] = $skill }
+    foreach ($file in (Get-CenterSkillFiles)) {
+        $record = $indexed[$file.FullName]
+        if (-not $record) {
+            $fm = Get-Frontmatter -Path $file.FullName
+            $name = if ($fm.Name) { $fm.Name } else { $file.Directory.Name }
+            New-DoctorFinding 'unindexed-skill' $name $file.FullName '运行 index 把它加入检索。'
+        } else {
+            $indexed.Remove($file.FullName)
+            if ((Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ne $record.hash) {
+                New-DoctorFinding 'changed-index-entry' $record.name $file.FullName '入口内容已变更，运行 index 更新检索。'
+            }
+        }
+    }
+    foreach ($path in ($indexed.Keys | Sort-Object)) {
+        $code = if (Test-Path -LiteralPath $path -PathType Leaf) { 'outdated-index-entry' } else { 'missing-index-entry' }
+        New-DoctorFinding $code $indexed[$path].name $path '该入口已移出当前的索引范围，运行 index 更新。'
+    }
+}
+
+function Repair-DoctorIndex {
+    param([string]$ExpectedHash)
+
+    $index = Invoke-Index -DataOnly
+    $backup = Write-IndexSnapshot -Index $index -ExpectedHash $ExpectedHash -JournalRepair
+    [pscustomobject]@{ index = $index; backup = $backup }
+}
+
+function Get-DoctorQuality {
+    param($Skill, $Frontmatter)
+
+    if (-not $Frontmatter.Raw) { return }
+    if (-not $Frontmatter.Name) {
+        New-DoctorFinding 'missing-skill-name' $Skill.name $Skill.source '补上 name，让客户端可以识别技能。'
+    } elseif ($Frontmatter.Name.Length -gt 64 -or $Frontmatter.Name -cnotmatch '^[\p{Ll}\p{Lo}\p{Nd}]+(?:-[\p{Ll}\p{Lo}\p{Nd}]+)*$') {
+        New-DoctorFinding 'nonportable-name' $Skill.name $Skill.source '发布时使用小写字母、数字和单个连字符，长度不超过 64 个字符。'
+    }
+    if (-not $Frontmatter.HasDescription -or -not $Frontmatter.Description) {
+        New-DoctorFinding 'missing-description' $Skill.name $Skill.source '填写 description，写清能做什么、什么任务会触发。'
+    } elseif ($Frontmatter.Description.Length -gt 1024) {
+        New-DoctorFinding 'long-description' $Skill.name $Skill.source "当前 $($Frontmatter.Description.Length) 字符。保留用途和触发边界，将展开说明放到正文。"
+    }
+    $lines = @(Get-Content -LiteralPath $Skill.source -Encoding UTF8 -TotalCount 501).Count
+    if ($lines -gt 500) {
+        New-DoctorFinding 'long-skill' $Skill.name $Skill.source '入口超过 500 行。可将低频示例和详细步骤移到 references/，在入口保留链接。'
+    }
+}
+
+function Get-DoctorRoutingOverlap {
+    param($Skills)
+
+    # Compare sustained wording, independently of punctuation and script/language.
+    $byWording = @{}
+    foreach ($skill in $Skills) {
+        $wording = ([string]$skill.description).ToLowerInvariant() -replace '[^\p{L}\p{N}]', ''
+        if ($wording.Length -lt 48) { continue }
+        $prefix = $wording.Substring(0, 48)
+        if (-not $byWording.ContainsKey($prefix)) { $byWording[$prefix] = New-Object 'System.Collections.Generic.List[object]' }
+        $byWording[$prefix].Add($skill)
+    }
+    foreach ($group in $byWording.Values) {
+        $names = @($group.name | Sort-Object -Unique)
+        if ($names.Count -gt 1) {
+            $paths = @($group.source | Sort-Object -Unique)
+            New-DoctorFinding 'overlapping-descriptions' ($names -join ' / ') $paths '描述开头高度相近。分别补充触发条件、产物与边界，并用相近请求检查检索结果。'
+        }
+    }
+}
+
 function Invoke-Doctor {
-    $idx = Read-Index
-    if (-not $idx) { return }
-    Write-H "体检：$($idx.skillCount) 个技能"
+    $filter = ($Query -join ' ').Trim()
+    $indexExists = Test-Path -LiteralPath $script:IndexPath -PathType Leaf
+    $indexHash = if ($Fix -and $indexExists) { (Get-FileHash -LiteralPath $script:IndexPath -Algorithm SHA256).Hash }
+    $indexIssue = if (-not $indexExists) { 'missing-index' }
+    $idx = @{ skills = @(); skillCount = 0 }
+    if ($indexExists) {
+        try {
+            $loaded = Read-Index
+            if ($null -eq $loaded.skills -or $null -eq $loaded.skillCount -or @($loaded.skills | Where-Object { -not $_.path -or -not $_.name }).Count) {
+                throw '索引缺少技能清单或必填字段。'
+            }
+            $idx = $loaded
+        } catch {
+            $indexIssue = 'invalid-index'
+        }
+    }
+    $indexFindings = @(if ($indexIssue) {
+        New-DoctorFinding $indexIssue '中心索引' $script:IndexPath '运行 doctor -Fix 从技能文件重建索引。'
+    } else {
+        Get-DoctorIndexDrift -Index $idx
+    })
+    $indexRepair = $null
+    if ($Fix -and -not $filter -and $indexFindings.Count) {
+        if ($DryRun) {
+            $indexRepair = @{ status = 'planned'; backup = $null }
+        } else {
+            $rebuilt = Repair-DoctorIndex -ExpectedHash $indexHash
+            $idx = $rebuilt.index
+            $indexRepair = @{ status = 'rebuilt'; backup = $rebuilt.backup }
+            $indexFindings = @()
+        }
+    }
+    $clientNames = if ($script:DoctorClientsSpecified) { $Clients } else { $script:ClientDirs.Keys | Sort-Object }
+    $repairs = @(if ($Fix) { Invoke-DoctorRepair -ClientNames $clientNames -Filter $filter })
+    $clientStatus = [ordered]@{}
+    $entries = @(
+        foreach ($skill in $idx.skills) {
+            $path = Join-Path $skill.path 'SKILL.md'
+            $status = if (Test-Path -LiteralPath $path -PathType Leaf) { 'ok' } else { 'missing-index-entry' }
+            [pscustomobject]@{ name = $skill.name; owner = '中心库'; path = $path; source = $path; status = $status; hash = $null }
+        }
+        foreach ($client in $clientNames) {
+            $directory = $script:ClientDirs[$client]
+            if (-not $directory) {
+                $clientStatus[$client] = @{ path = $null; status = 'unknown'; count = 0 }
+                continue
+            }
+            if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+                $clientStatus[$client] = @{ path = $directory; status = 'missing'; count = 0 }
+                continue
+            }
+            $found = @(Get-DoctorClientEntries -Directory $directory -RootDirectory)
+            $clientStatus[$client] = @{ path = $directory; status = 'ok'; count = $found.Count }
+            foreach ($entry in $found) {
+                [pscustomobject]@{
+                    name = Split-Path -Leaf (Split-Path -Parent $entry.Path)
+                    owner = $client; path = $entry.Path; source = $entry.Source; status = $entry.Status; hash = $null
+                }
+            }
+        }
+    )
 
-    $issues = 0
-    if ($idx.duplicates.Count -gt 0) {
-        Write-No "内容完全重复：$($idx.duplicates.Count) 组"
-        foreach ($d in $idx.duplicates) { Write-Dim $d }
-        $issues += $idx.duplicates.Count
+    $routingSources = New-Object 'System.Collections.Generic.List[object]'
+    $issues = @(
+        $indexFindings
+        foreach ($entry in ($entries | Where-Object { $_.owner -ne '中心库' -and $_.status -ne 'ok' })) {
+            New-DoctorFinding $entry.status $entry.name $entry.path $entry.source
+        }
+        foreach ($group in ($entries | Where-Object status -eq 'ok' | Group-Object source)) {
+            $path = $group.Group[0].source
+            $fm = Get-Frontmatter -Path $path
+            $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+            foreach ($entry in $group.Group) {
+                if ($fm.Name) { $entry.name = $fm.Name }
+                $entry.hash = $hash
+            }
+            $name = $group.Group[0].name
+            if ($group.Group.owner -contains '中心库') {
+                if (-not $fm.Raw) { New-DoctorFinding 'missing-frontmatter' $name $path '' }
+                if ($fm.Description.Length -lt 40) { New-DoctorFinding 'short-description' $name $path $fm.Description }
+            }
+            if ($Optimize -or $Check) {
+                Get-DoctorQuality -Skill $group.Group[0] -Frontmatter $fm
+                if ($group.Group.owner -contains '中心库') {
+                    $routingSources.Add([pscustomobject]@{ name = $name; source = $path; description = $fm.Description })
+                }
+            }
+            Get-DoctorReferences -Path $path -Name $name
+        }
+        foreach ($group in ($entries | Where-Object status -eq 'ok' | Group-Object name)) {
+            $sources = @($group.Group.source | Sort-Object -Unique)
+            if ($sources.Count -gt 1) {
+                $detail = if (@($group.Group.hash | Sort-Object -Unique).Count -eq 1) { 'SKILL.md 内容相同' } else { 'SKILL.md 内容不同' }
+                New-DoctorFinding 'same-name' $group.Name $sources $detail
+                if ($Optimize) {
+                    foreach ($clientGroup in ($group.Group | Where-Object owner -ne '中心库' | Group-Object owner)) {
+                        if (@($clientGroup.Group.source | Sort-Object -Unique).Count -gt 1) {
+                            New-DoctorFinding 'client-route-collision' $group.Name $clientGroup.Group.path "[$($clientGroup.Name)] 同一个客户端有多个来源。比对触发范围后再决定使用哪一份。"
+                        }
+                    }
+                }
+            }
+        }
+        if ($Optimize) { Get-DoctorRoutingOverlap -Skills $routingSources }
+        foreach ($group in ($entries | Where-Object { $_.owner -eq '中心库' -and $_.hash } | Group-Object hash)) {
+            if ($group.Count -gt 1) {
+                New-DoctorFinding 'identical-index-content' $group.Group[0].name $group.Group.path ''
+            }
+        }
+    )
+
+    if ($filter) {
+        $entries = @($entries | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+        $issues = @($issues | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 })
+    }
+    $hasErrors = $issues.severity -contains 'error'
+    $failed = $repairs.status -contains 'failed' -or ($Check -and $hasErrors)
+    if ($Json) {
+        ConvertTo-Json -InputObject ([pscustomobject]@{
+            index = $script:IndexPath; indexedCount = $idx.skillCount; clients = $clientStatus; entries = $entries; issues = $issues; repairs = $repairs; indexRepair = $indexRepair; journal = $script:RepairJournal
+        }) -Depth 6
+        if ($failed) { exit 1 }
+        return
     }
 
-    $weak = @($idx.skills | Where-Object { $_.descLen -lt 40 -and $_.category -notlike '_*' })
-    if ($weak.Count -gt 0) {
-        Write-No "描述太短（路由难命中）：$($weak.Count) 个"
-        foreach ($w in ($weak | Select-Object -First 10)) { Write-Dim ("{0}  [{1}] {2}" -f $w.name, $w.category, $(if ($w.description) { $w.description } else { '(空)' })) }
-        $issues += $weak.Count
+    if ($script:RepairJournal) { Write-Dim "修复日志：$script:RepairJournal" }
+    if ($indexRepair) {
+        Write-H '索引修复'
+        if ($indexRepair.status -eq 'planned') { Write-No '拟从磁盘重新生成中心索引' }
+        else { Write-Ok '已重新生成中心索引' }
+        if ($indexRepair.backup) { Write-Dim $indexRepair.backup }
     }
-
-    $noRaw = @($idx.skills | Where-Object { -not $_.hasRaw })
-    if ($noRaw.Count -gt 0) {
-        Write-No "没有 frontmatter（客户端可能不认）：$($noRaw.Count) 个"
-        foreach ($w in ($noRaw | Select-Object -First 5)) { Write-Dim $w.dir }
-        $issues += $noRaw.Count
+    if ($Fix) {
+        Write-H '备份归档'
+        if (-not $repairs.Count) { Write-Ok '没有符合条件的备份' }
+        $repairLabels = @{ planned = '拟归档'; archived = '已归档'; 'destination-exists' = '目标已存在，跳过'; failed = '归档失败' }
+        foreach ($repair in $repairs) {
+            Write-Host "  [$($repairLabels[$repair.status])] $($repair.from)"
+            Write-Dim $repair.to
+            if ($repair.error) { Write-Bad $repair.error }
+        }
     }
-
-    Write-Host ''
-    foreach ($c in $Clients) {
-        if (-not $script:ClientDirs.ContainsKey($c)) { continue }
-        $d = $script:ClientDirs[$c]
-        if (-not (Test-Path -LiteralPath $d)) { Write-Dim ("[{0}] 不存在: {1}" -f $c, $d); continue }
-        $n = @(Get-ChildItem -LiteralPath $d -Directory -Force -ErrorAction SilentlyContinue).Count
-        Write-Host ("  [{0}] {1} 个技能目录" -f $c, $n)
+    Write-H "体检：中心索引 $($idx.skillCount) 个技能"
+    foreach ($client in $clientStatus.Keys) {
+        $state = $clientStatus[$client]
+        switch ($state.status) {
+            'ok' { Write-Host "  [$client] $($state.count) 个技能入口" }
+            'missing' { Write-No "[$client] 目录不可用：$($state.path)" }
+            'unknown' { Write-No "[$client] 未配置" }
+        }
     }
+    if ($filter) {
+        Write-H "技能位置：$filter"
+        if (-not $entries.Count) { Write-No '没有匹配的技能' }
+        foreach ($entry in $entries) {
+            Write-Host "  [$($entry.owner)] $($entry.name)"
+            Write-Dim $entry.path
+            if ($entry.source -and $entry.source -ne $entry.path) { Write-Dim "来源：$($entry.source)" }
+        }
+    }
+    $labels = @{
+        'missing-index' = '缺少索引'; 'invalid-index' = '索引损坏'; 'unindexed-skill' = '技能未纳入索引'; 'changed-index-entry' = '索引内容过期'
+        'outdated-index-entry' = '技能已移出索引范围'; 'missing-index-entry' = '索引路径失效'; 'broken-link' = '客户端目录链接失效'; 'missing-entry' = '客户端链接缺少 SKILL.md'
+        'missing-frontmatter' = '没有 frontmatter'; 'short-description' = '描述太短'; 'same-name' = '同名技能有多份来源'
+        'missing-skill-name' = '缺少技能名称'; 'nonportable-name' = '名称兼容性建议'; 'missing-description' = '缺少标准描述'
+        'long-description' = '描述超过 1024 字符'; 'long-skill' = '入口拆分建议'; 'overlapping-descriptions' = '技能触发描述可能重叠'; 'client-route-collision' = '同一客户端有多个同名技能'
+        'missing-reference' = '引用路径未找到'; 'identical-index-content' = '中心库 SKILL.md 内容完全重复'
+    }
+    $severityLabels = @{ error = '故障'; review = '待核对'; advice = '优化建议' }
+    foreach ($key in 'error', 'review', 'advice') {
+        $count = @($issues | Where-Object severity -eq $key).Count
+        if ($count) { Write-Host "  $($severityLabels[$key]) $count 项" }
+    }
+    foreach ($group in ($issues | Group-Object -Property severity, code)) {
+        $first = $group.Group[0]
+        Write-H "[$($severityLabels[$first.severity])] $($labels[$first.code])：$($group.Count)"
+        foreach ($issue in $group.Group) {
+            Write-Host "  $($issue.name) $($issue.detail)"
+            foreach ($path in $issue.path) {
+                if ($issue.line) { Write-Dim ('{0}:{1}' -f $path, $issue.line) } else { Write-Dim $path }
+            }
+        }
+    }
+    if ($issues.Count) { Write-No "共 $($issues.Count) 条发现" } else { Write-Ok '没有发现技能问题' }
+    if ($failed) { exit 1 }
+}
 
-    Write-Host ''
-    if ($issues -eq 0) { Write-Ok '没发现问题' } else { Write-No "共 $issues 处可改进" }
+# ---------------------------------------------------------------- read-only MCP
+
+function Read-McpSkill {
+    param($Index, [string]$Id)
+
+    $directory = if ($Id -ceq '.') { '' } else { $Id }
+    $skill = @($Index.skills | Where-Object dir -CEQ $directory)
+    if ($skill.Count -ne 1) { throw '技能标识不存在，请先检索并使用返回的 id。' }
+    $rootPath = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+    $file = [IO.Path]::GetFullPath((Join-Path $skill[0].path 'SKILL.md'))
+    if (-not $file.StartsWith($rootPath + '\', [StringComparison]::OrdinalIgnoreCase)) {
+        throw '该入口不在已配置的技能库内。'
+    }
+    $item = Get-Item -LiteralPath $file -Force
+    if ($item.PSIsContainer -or $item.Length -gt 262144) { throw 'SKILL.md 需要是小于 256 KiB 的普通文件。' }
+    for ($part = $item; $part -and $part.FullName.TrimEnd('\') -ine $rootPath; $part = (Get-Item -LiteralPath (Split-Path -Parent $part.FullName) -Force)) {
+        if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'MCP 不读取库内的链接或重解析点。' }
+    }
+    return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
+}
+
+function Invoke-SkillMcp {
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [Console]::InputEncoding = $utf8
+    [Console]::OutputEncoding = $utf8
+    $readOnly = @{ readOnlyHint = $true; openWorldHint = $false }
+    $mcpTools = @(
+        @{
+            name = 'search_skills'; description = 'Search the configured local Skill Hub by task keywords. Call first for meetings, document preparation, release checklists, troubleshooting, and design. Returns candidate IDs and descriptions, or an empty list.'
+            inputSchema = @{ type = 'object'; properties = @{ query = @{ type = 'string'; minLength = 1; maxLength = 512 }; limit = @{ type = 'integer'; minimum = 1; maximum = 10 } }; required = @('query'); additionalProperties = $false }
+            annotations = $readOnly
+        }
+        @{
+            name = 'read_skill'; description = 'Read the full SKILL.md for a candidate ID returned by search_skills. Apply the steps relevant to the user task.'
+            inputSchema = @{ type = 'object'; properties = @{ id = @{ type = 'string'; minLength = 1 } }; required = @('id'); additionalProperties = $false }
+            annotations = $readOnly
+        }
+    )
+    while ($null -ne ($line = [Console]::ReadLine())) {
+        if (-not $line.Trim()) { continue }
+        $response = @{ jsonrpc = '2.0'; id = $null }
+        try { $message = ConvertFrom-Json -InputObject $line }
+        catch {
+            $response.error = @{ code = -32700; message = 'Parse error' }
+            [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
+            continue
+        }
+        if ($null -eq $message.id) { continue }
+        $response.id = $message.id
+        switch ($message.method) {
+            'initialize' {
+                $protocol = if ($message.params.protocolVersion -in @('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')) { $message.params.protocolVersion } else { '2025-11-25' }
+                $response.result = @{
+                    protocolVersion = $protocol; serverInfo = @{ name = 'skill-hub'; version = $script:Version }; capabilities = @{ tools = @{} }
+                    instructions = 'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, read_skill for the chosen ID, then apply the skill. Continue normally when no skill matches.'
+                }
+            }
+            'ping' { $response.result = @{} }
+            'tools/list' { $response.result = @{ tools = $mcpTools } }
+            'tools/call' {
+                try {
+                    $arguments = $message.params.arguments
+                    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
+                    $index = Read-IndexSnapshot
+                    if (-not $index.root -or [IO.Path]::GetFullPath($index.root).TrimEnd('\') -ine $Root.TrimEnd('\')) {
+                        throw '索引根目录与配置不同，请使用正确的 -Root 或重新生成索引。'
+                    }
+                    switch ($message.params.name) {
+                        'search_skills' {
+                            if ($arguments.query -isnot [string] -or -not $arguments.query.Trim() -or $arguments.query.Length -gt 512) {
+                                throw 'query 必须是 1 到 512 字符的检索词。'
+                            }
+                            $limit = if ($null -ne $arguments.limit) { [Math]::Max(1, [Math]::Min(10, [int]$arguments.limit)) } else { 5 }
+                            $found = Invoke-Find -Terms @($arguments.query) -Limit $limit -SearchIndex $index -ReturnObject
+                            $candidates = @($found.skills | ForEach-Object {
+                                $id = if ($_.dir) { $_.dir } else { '.' }
+                                @{ id = $id; name = $_.name; description = $_.description }
+                            })
+                            $body = ConvertTo-Json -InputObject @{ skills = $candidates } -Depth 5 -Compress
+                        }
+                        'read_skill' {
+                            if ($arguments.id -isnot [string] -or -not $arguments.id) { throw '请提供检索返回的技能 id。' }
+                            $body = Read-McpSkill -Index $index -Id $arguments.id
+                        }
+                        default { throw '未知工具。' }
+                    }
+                    $response.result = @{ content = @(@{ type = 'text'; text = $body }) }
+                } catch { $response.result = @{ isError = $true; content = @(@{ type = 'text'; text = $_.Exception.Message }) } }
+            }
+            default { $response.error = @{ code = -32601; message = 'Method not found' } }
+        }
+        [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
+    }
 }
 
 # ---------------------------------------------------------------- 入口
@@ -701,7 +1449,13 @@ skill-hub v$script:Version
   skill-hub.ps1 find <关键词>     检索技能与知识库
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
-  skill-hub.ps1 doctor           查重复、短描述、坏 frontmatter
+  skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
+  skill-hub.ps1 doctor -Fix [-DryRun]  修复索引并归档旧备份
+  skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
+  skill-hub.ps1 doctor -Optimize       检查入口、描述和技能检索重叠
+  skill-hub.ps1 doctor [技能名]  核对索引、客户端技能及本地文件引用
+  skill-hub.ps1 mcp              启动只读 MCP 标准输入输出服务
+  skill-hub.ps1 install -Project <目录> [-DryRun]  连接项目的原生技能并写入启动规则
   skill-hub.ps1 install          把"先检索再动手"的说明写进 DSH/Codex 的 AGENTS.md
   skill-hub.ps1 adopt [-DryRun]  把只在客户端里的技能并入中心库（只复制）
 
@@ -709,7 +1463,8 @@ skill-hub v$script:Version
   -Root <路径>      技能库根目录（默认 ~/.skills）
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
-  -Json             find/index 输出 JSON
+  -Json             find/index/doctor/rollback 输出 JSON
+  -Check            doctor 发现故障时返回退出码 1
   -DryRun           只演练
 "@ -ForegroundColor Gray
 }
@@ -719,7 +1474,9 @@ switch ($Command.ToLower()) {
     'find' { Invoke-Find }
     'list' { Invoke-List }
     'sync' { Invoke-Sync }
-    'doctor' { Invoke-Doctor }
+    'doctor' { if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor } }
+    'rollback' { Invoke-Rollback }
+    'mcp' { Invoke-SkillMcp }
     'install' { Invoke-Install }
     'adopt' { Invoke-Adopt }
     default { Show-Help }

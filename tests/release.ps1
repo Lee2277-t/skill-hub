@@ -1,0 +1,236 @@
+﻿$ErrorActionPreference = 'Stop'
+$release = Split-Path -Parent $PSScriptRoot
+$engine = (Get-Process -Id $PID).Path
+$temp = (Get-Item -LiteralPath $env:TEMP).FullName
+$work = Join-Path $temp ('skill-hub-release-中文 空格-' + [guid]::NewGuid().ToString('N'))
+$checks = 0
+
+function Assert-Test {
+    param([string]$Name, [bool]$Passed)
+    if (-not $Passed) { throw "[FAIL] $Name" }
+    $script:checks++
+    Write-Host "[OK] $Name"
+}
+
+function Run-Hub {
+    param([string[]]$Arguments, [int]$ExitCode = 0)
+    $ErrorActionPreference = 'Continue'
+    $result = & $engine -NoProfile -ExecutionPolicy Bypass -File $tool @Arguments 2>&1
+    if ($LASTEXITCODE -ne $ExitCode) { throw "Unexpected exit code $LASTEXITCODE for $Arguments`n$result" }
+    $result -join "`n"
+}
+
+function Write-Text {
+    param([string]$Path, [string]$Content)
+    [IO.Directory]::CreateDirectory((Split-Path -Parent $Path)) | Out-Null
+    [IO.File]::WriteAllText($Path, $Content, (New-Object Text.UTF8Encoding($false)))
+}
+
+try {
+    New-Item -ItemType Directory -Path $work | Out-Null
+    Copy-Item -LiteralPath (Join-Path $release 'skill-hub.ps1') -Destination $work
+    Copy-Item -LiteralPath (Join-Path $release 'examples') -Destination $work -Recurse
+    $tool = Join-Path $work 'skill-hub.ps1'
+    $configPath = Join-Path $work 'skill-hub.config.json'
+    $indexPath = Join-Path $work '.demo\index\index.json'
+    $codexFile = Join-Path $work '.demo\codex\AGENTS.md'
+    $override = Join-Path $work '.demo\codex\AGENTS.override.md'
+    $dshFile = Join-Path $work '.demo\dsh\AGENTS.md'
+    $clientRoot = Join-Path $work '.demo\codex\skills'
+    $archiveRoot = Join-Path $work '.demo\codex\skill-hub-backups-skills'
+    Copy-Item -LiteralPath (Join-Path $work 'examples\skill-hub.demo.json') -Destination $configPath
+
+    Run-Hub @('index') | Out-Null
+    $before = (Get-FileHash -LiteralPath $indexPath).Hash
+    $index = Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Test 'Clean start resolves relative paths from the script directory' ($index.skillCount -eq 3)
+    $index | Add-Member -NotePropertyName fixtureOldSnapshot -NotePropertyValue $true
+    [IO.File]::WriteAllText($indexPath, (ConvertTo-Json -InputObject $index -Depth 6))
+    $held = [IO.File]::Open($indexPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    $reader = New-Object IO.StreamReader($held, [Text.Encoding]::UTF8)
+    try {
+        Run-Hub @('index') | Out-Null
+        $openSnapshot = ConvertFrom-Json -InputObject ($reader.ReadToEnd())
+    } finally { $reader.Dispose() }
+    $before = (Get-FileHash -LiteralPath $indexPath).Hash
+    $newSnapshot = Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    Assert-Test 'An open reader keeps the old complete snapshot during atomic index replacement' (
+        $openSnapshot.fixtureOldSnapshot -eq $true -and $openSnapshot.skillCount -eq 3 -and
+        -not $newSnapshot.fixtureOldSnapshot -and $newSnapshot.skillCount -eq 3)
+    $checkDemo = Run-Hub @('doctor', '-Check', '-Json') | ConvertFrom-Json
+    Assert-Test 'Index can replace a populated snapshot and CI allows advisory findings' ($checkDemo.indexedCount -eq 3 -and
+        $checkDemo.issues.severity -notcontains 'error' -and -not (Get-ChildItem -LiteralPath (Split-Path -Parent $indexPath) -Filter '*.tmp'))
+    Run-Hub @('install', '-DryRun') | Out-Null
+    Assert-Test 'Install preview creates neither platform file' (-not (Test-Path -LiteralPath $codexFile) -and -not (Test-Path -LiteralPath $dshFile))
+    Write-Text $codexFile "Codex base`r`n"
+    Write-Text $override "Personal override`r`n"
+    Run-Hub @('install') | Out-Null
+    $rule = [IO.File]::ReadAllText($override)
+    $dshRule = [IO.File]::ReadAllText($dshFile)
+    Assert-Test 'Both sessions receive the command at their effective rule file' ($rule.Contains($tool) -and $dshRule.Contains($tool) -and
+        $rule.StartsWith("Personal override`r`n") -and [IO.File]::ReadAllText($codexFile) -ceq "Codex base`r`n")
+    $ruleHash = (Get-FileHash -LiteralPath $override).Hash
+    Run-Hub @('install') | Out-Null
+    Assert-Test 'Installing twice does not change the effective instructions' ((Get-FileHash -LiteralPath $override).Hash -eq $ruleHash)
+    $command = ($dshRule -split '\r?\n' | Where-Object { $_ -like 'powershell.exe*' }).Replace('具体关键词', '会议纪要')
+    $output = & ([scriptblock]::Create($command))
+    Assert-Test 'Generated command resolves a skill without relying on working directory' ($LASTEXITCODE -eq 0 -and ((& ([scriptblock]::Create($command + ' -Json'))) | ConvertFrom-Json).skills[0].name -eq 'meeting-actions')
+    $ambiguous = Run-Hub @('find', '发布检查', '-Json') | ConvertFrom-Json
+    $chosen = Run-Hub @('find', '发布检查 回滚清单 技术变更', '-Json') | ConvertFrom-Json
+    $none = Run-Hub @('find', '海水盐分 [?', '-Json') | ConvertFrom-Json
+    Assert-Test 'Matching, disambiguation and no-result CLI output are distinct' ($ambiguous.skills.Count -eq 2 -and $chosen.skills[0].name -eq 'release-checklist' -and $none.skills.Count -eq 0)
+
+    $skillText = [IO.File]::ReadAllText((Join-Path $work 'examples\skills\协作\meeting-actions\SKILL.md'))
+    $backupName = 'meeting-actions.bak-20261129'
+    $backup = Join-Path $clientRoot $backupName
+    $archived = Join-Path $archiveRoot $backupName
+    Write-Text (Join-Path $clientRoot 'meeting-actions\SKILL.md') $skillText
+    Write-Text (Join-Path $backup 'SKILL.md') $skillText
+    Write-Text (Join-Path $backup 'payload.txt') 'archive me'
+    Write-Text (Join-Path $work 'examples\skills\测试\fixture\SKILL.md') "---`nname: fixture`ndescription: Fixture.`n---`n[broken](references/absent.md)`n`n``scripts/possible.ps1``"
+    $plan = Run-Hub @('doctor', '-Fix', '-DryRun', '-Json') | ConvertFrom-Json
+    Assert-Test 'Fix preview preserves the index and backup directory' ($plan.indexRepair.status -eq 'planned' -and $plan.repairs[0].status -eq 'planned' -and
+        -not $plan.journal -and (Get-FileHash -LiteralPath $indexPath).Hash -eq $before -and (Test-Path -LiteralPath $backup))
+    Write-Text (Join-Path $archived 'payload.txt') 'existing copy'
+    $conflict = Run-Hub @('doctor', '-Fix', '-Json') | ConvertFrom-Json
+    Assert-Test 'Fix preserves an occupied destination and classifies findings' ($conflict.repairs[0].status -eq 'destination-exists' -and
+        [IO.File]::ReadAllText((Join-Path $archived 'payload.txt')) -eq 'existing copy' -and (Test-Path -LiteralPath $backup) -and
+        ($conflict.issues | Where-Object detail -eq 'references/absent.md').severity -eq 'error' -and
+        ($conflict.issues | Where-Object detail -eq 'scripts/possible.ps1').severity -eq 'review' -and
+        ($conflict.issues | Where-Object code -eq 'short-description').severity -contains 'advice')
+    $gate = Run-Hub -Arguments @('doctor', '-Check', '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'CI gate reports existing hard errors in machine-readable output' ($gate.issues.severity -contains 'error')
+    $conflictUndo = Run-Hub @('rollback', '-Journal', $conflict.journal, '-Json') | ConvertFrom-Json
+    Assert-Test 'Index rollback restores original bytes despite a skipped archive' ($conflictUndo.outcomes[0].status -eq 'restored' -and (Get-FileHash -LiteralPath $indexPath).Hash -eq $before)
+    [IO.Directory]::Move($archived, (Join-Path $archiveRoot 'prior-copy'))
+
+    $dshRoot = Join-Path $work '.demo\dsh\skills'
+    [IO.Directory]::CreateDirectory($dshRoot) | Out-Null
+    Write-Text (Join-Path $work '.demo\dsh\skill-hub-backups-skills') 'occupied by file'
+    $partial = Run-Hub -Arguments @('doctor', '-Fix', '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'A partial failure reports the failed target and journals completed changes' ($partial.indexRepair.status -eq 'rebuilt' -and $partial.repairs.status -contains 'failed' -and
+        $partial.repairs.status -contains 'archived' -and (Test-Path -LiteralPath $partial.journal) -and -not (Test-Path -LiteralPath $backup))
+    [IO.File]::AppendAllText($partial.journal, '{"kind":')
+    $undoPlan = Run-Hub @('rollback', '-Journal', $partial.journal, '-DryRun', '-Json') | ConvertFrom-Json
+    Assert-Test 'Rollback preview tolerates an interrupted final journal entry' (@($undoPlan.outcomes | Where-Object status -eq 'planned').Count -eq 2 -and (Test-Path -LiteralPath $archived) -and
+        (Get-FileHash -LiteralPath $indexPath).Hash -ne $before)
+    $undo = Run-Hub @('rollback', '-Journal', $partial.journal, '-Json') | ConvertFrom-Json
+    Assert-Test 'Rollback restores both index and backup payload' (@($undo.outcomes | Where-Object status -eq 'restored').Count -eq 2 -and
+        (Get-FileHash -LiteralPath $indexPath).Hash -eq $before -and [IO.File]::ReadAllText((Join-Path $backup 'payload.txt')) -eq 'archive me')
+    $again = Run-Hub @('rollback', '-Journal', $partial.journal, '-Json') | ConvertFrom-Json
+    Assert-Test 'Repeated rollback does not apply again' (@($again.outcomes | Where-Object status -eq 'skipped').Count -eq 2)
+
+    $malformed = '<!-- SKILL-HUB:BEGIN --> broken'
+    Write-Text $override $malformed
+    Run-Hub -Arguments @('install') -ExitCode 1 | Out-Null
+    Assert-Test 'A malformed marker leaves the user file intact' ([IO.File]::ReadAllText($override) -ceq $malformed)
+    [IO.File]::WriteAllBytes($override, [byte[]]@(255, 254, 65, 0))
+    $foreignHash = (Get-FileHash -LiteralPath $override).Hash
+    Run-Hub -Arguments @('install') -ExitCode 1 | Out-Null
+    Assert-Test 'Unsupported encoding leaves the original instructions intact' ((Get-FileHash -LiteralPath $override).Hash -eq $foreignHash)
+    $project = Join-Path $work '共享项目'
+    [IO.Directory]::CreateDirectory($project) | Out-Null
+    $projectRule = Join-Path $project 'AGENTS.md'
+    $projectSkills = Join-Path $project '.agents\skills'
+    Run-Hub @('install', '-Project', $project, '-DryRun') | Out-Null
+    Assert-Test 'Native install preview writes neither project rules nor skill links' (-not (Test-Path -LiteralPath $projectRule) -and -not (Test-Path -LiteralPath $projectSkills))
+    $personalSkill = Join-Path $projectSkills 'release-announcement\SKILL.md'
+    Write-Text $personalSkill 'This project already owns this skill.'
+    Write-Text (Join-Path $work 'examples\skills\duplicate\release-checklist\SKILL.md') "---`nname: release-checklist`ndescription: Duplicate fixture.`n---`n"
+    Run-Hub @('index') | Out-Null
+    Run-Hub @('install', '-Project', $project) | Out-Null
+    $candidate = Join-Path $projectSkills 'meeting-actions'
+    $duplicate = Join-Path $projectSkills 'release-checklist'
+    $link = Get-Item -LiteralPath $candidate
+    $source = Join-Path $work 'examples\skills\协作\meeting-actions\SKILL.md'
+    Assert-Test 'Project search sees original skill content and preserves conflicts' ($link.LinkType -eq 'Junction' -and
+        [IO.File]::ReadAllText((Join-Path $candidate 'SKILL.md')) -ceq [IO.File]::ReadAllText($source) -and
+        [IO.File]::ReadAllText($personalSkill) -ceq 'This project already owns this skill.' -and
+        -not (Test-Path -LiteralPath $duplicate) -and [IO.File]::ReadAllText($projectRule).Contains('.agents/skills'))
+    $beforeProjectInstall = (Get-FileHash -LiteralPath $projectRule).Hash
+    Run-Hub @('install', '-Project', $project) | Out-Null
+    Assert-Test 'Project native install is idempotent' ((Get-FileHash -LiteralPath $projectRule).Hash -eq $beforeProjectInstall -and
+        (Get-Item -LiteralPath $candidate).LinkType -eq 'Junction')
+    $localPath = Join-Path $projectSkills 'project-local\SKILL.md'
+    Write-Text $localPath 'Local skill'
+    $status = Run-Hub @('doctor', '-Project', $project, '-Json') | ConvertFrom-Json
+    Assert-Test 'Project audit separates linked, conflicting, duplicate and local-only skills' (
+        ($status.links | Where-Object name -eq 'meeting-actions').status -eq 'linked' -and
+        ($status.links | Where-Object name -eq 'release-announcement').status -eq 'conflict' -and
+        ($status.links | Where-Object name -eq 'release-checklist').status -eq 'duplicate-source' -and
+        ($status.links | Where-Object name -eq 'project-local').status -eq 'project-only' -and -not $status.journal)
+
+    [IO.Directory]::Delete($candidate, $false)
+    $preview = Run-Hub @('doctor', '-Project', $project, '-Fix', '-DryRun', '-Json') | ConvertFrom-Json
+    $projectGate = Run-Hub -Arguments @('doctor', 'meeting-actions', '-Project', $project, '-Check', '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Project CI gate detects a missing native link' ($projectGate.links[0].status -eq 'missing')
+    $planned = @($preview.links | Where-Object action -eq 'planned')
+    Assert-Test 'Project repair preview reports missing links without creating a link or journal' (
+        $planned.Count -eq 1 -and $planned[0].name -eq 'meeting-actions' -and $planned[0].status -eq 'missing' -and
+        -not $preview.journal -and -not (Test-Path -LiteralPath $candidate))
+
+    $repaired = Run-Hub @('doctor', '-Project', $project, '-Fix', '-Json') | ConvertFrom-Json
+    Assert-Test 'Project repair restores missing link and journals only its own creation' (
+        ($repaired.links | Where-Object name -eq 'meeting-actions').action -eq 'connected' -and
+        [IO.File]::ReadAllText((Join-Path $candidate 'SKILL.md')) -ceq [IO.File]::ReadAllText($source) -and
+        @(Get-Content -LiteralPath $repaired.journal).Count -eq 1)
+    $wrong = Run-Hub -Arguments @('rollback', '-Project', $work, '-Journal', $repaired.journal, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $previewUndo = Run-Hub @('rollback', '-Project', $project, '-Journal', $repaired.journal, '-DryRun', '-Json') | ConvertFrom-Json
+    Assert-Test 'Project rollback enforces project scope and previews safely' (
+        $wrong.outcomes[0].status -eq 'failed' -and $previewUndo.outcomes[0].status -eq 'planned' -and (Test-Path -LiteralPath $candidate))
+    $undoProject = Run-Hub @('rollback', '-Project', $project, '-Journal', $repaired.journal, '-Json') | ConvertFrom-Json
+    Assert-Test 'Project rollback removes only the recorded junction' (
+        $undoProject.outcomes[0].status -eq 'restored' -and -not (Test-Path -LiteralPath $candidate) -and
+        (Test-Path -LiteralPath $source) -and (Test-Path -LiteralPath $localPath) -and
+        (Get-FileHash -LiteralPath $projectRule).Hash -eq $beforeProjectInstall)
+
+    $repairedAgain = Run-Hub @('doctor', '-Project', $project, '-Fix', '-Json') | ConvertFrom-Json
+    [IO.Directory]::Delete($candidate, $false)
+    Write-Text (Join-Path $candidate 'SKILL.md') 'replacement owned by project'
+    $changedLink = Run-Hub @('rollback', '-Project', $project, '-Journal', $repairedAgain.journal, '-Json') | ConvertFrom-Json
+    Assert-Test 'Project rollback preserves an entry replaced with a user directory' (
+        $changedLink.outcomes[0].status -eq 'skipped' -and [IO.File]::ReadAllText((Join-Path $candidate 'SKILL.md')) -eq 'replacement owned by project')
+    $brokenSkill = Join-Path $work 'examples\skills\测试\broken-fixture'
+    Write-Text (Join-Path $brokenSkill 'SKILL.md') "---`nname: broken-fixture`ndescription: Broken native link fixture.`n---`n"
+    Run-Hub @('index') | Out-Null
+    $gone = Join-Path $work 'old-broken-target'
+    [IO.Directory]::CreateDirectory($gone) | Out-Null
+    New-Item -ItemType Junction -Path (Join-Path $projectSkills 'broken-fixture') -Target $gone | Out-Null
+    [IO.Directory]::Delete($gone, $false)
+    $brokenPreview = Run-Hub @('doctor', '-Project', $project, '-Fix', '-DryRun', '-Json') | ConvertFrom-Json
+    $brokenEntry = $brokenPreview.links | Where-Object name -eq 'broken-fixture'
+    Assert-Test 'An existing broken junction reports actual and expected sources without claiming it' (
+        $brokenEntry.status -eq 'broken-link' -and $brokenEntry.source -eq $brokenSkill -and
+        $brokenEntry.actualSource -eq $gone -and -not $brokenEntry.action -and -not $brokenPreview.journal)
+    foreach ($item in (Get-ChildItem -LiteralPath $projectSkills -Directory | Where-Object LinkType -eq 'Junction')) {
+        [IO.Directory]::Delete($item.FullName)
+    }
+    $requests = @(
+        @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
+        @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
+        @{ jsonrpc = '2.0'; id = 2; method = 'tools/call'; params = @{ name = 'search_skills'; arguments = @{ query = '会议纪要 行动项' } } }
+        @{ jsonrpc = '2.0'; id = 3; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = '协作\meeting-actions' } } }
+        @{ jsonrpc = '2.0'; id = 4; method = 'tools/call'; params = @{ name = 'search_skills'; arguments = @{ query = '拉丁学名' } } }
+        @{ jsonrpc = '2.0'; id = 5; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = '..\unrelated' } } }
+    ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
+    $oldEncoding = $OutputEncoding
+    try {
+        $OutputEncoding = New-Object Text.UTF8Encoding($false)
+        $answers = @($requests | & $engine -NoProfile -ExecutionPolicy Bypass -File $tool mcp | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    } finally { $OutputEncoding = $oldEncoding }
+    $match = $answers[2].result.content[0].text | ConvertFrom-Json
+    $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
+    Assert-Test 'MCP stdio supports UTF-8 discovery and only exposes the two read-only tools' ($answers.Count -eq 6 -and
+        $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
+        ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false)
+    Assert-Test 'MCP searches and reads selected skills from the configured index, with an empty no-match' ($match.skills[0].name -eq 'meeting-actions' -and
+        $answers[3].result.content[0].text.Contains('[DEMO-MEETING]') -and $noMatch.skills.Count -eq 0)
+    Assert-Test 'MCP rejects a file request that is not an indexed skill ID' ($answers[5].result.isError -eq $true)
+    Write-Host "Passed $checks release checks."
+} finally {
+    if (Test-Path -LiteralPath $work -PathType Container) {
+        $item = Get-Item -LiteralPath $work -Force
+        if ($item.Parent.FullName -eq $temp -and $item.Name -like 'skill-hub-release-*' -and
+            -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
+    }
+}
