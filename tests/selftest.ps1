@@ -8,7 +8,8 @@ if (-not (Test-Path -LiteralPath $tool)) { throw "找不到 skill-hub.ps1: $tool
 
 $engine = (Get-Process -Id $PID).Path
 $oldProfile = $env:USERPROFILE
-$work = Join-Path $env:TEMP ('skill-hub-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
+$temp = (Get-Item -LiteralPath $env:TEMP).FullName
+$work = Join-Path $temp ('skill-hub-test-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
 $skills = Join-Path $work 'skills'
 $hub = Join-Path $work 'hub'
 New-Item -ItemType Directory -Path $skills, $hub -Force | Out-Null
@@ -228,8 +229,7 @@ try {
 finally {
     $env:USERPROFILE = $oldProfile
     $item = Get-Item -LiteralPath $work -Force
-    $temp = Get-Item -LiteralPath $env:TEMP
-    if ($item.Parent.FullName -eq $temp.FullName -and $item.Name -like 'skill-hub-test-*' -and
+    if ($item.Parent.FullName -eq $temp -and $item.Name -like 'skill-hub-test-*' -and
         -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
         Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
     }

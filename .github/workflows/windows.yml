@@ -31,9 +31,9 @@ jobs:
       - name: Validate the public example library
         run: |
           $engine = (Get-Process -Id $PID).Path
-          $root = Join-Path $PWD 'examples/skills'
-          $hub = Join-Path $env:RUNNER_TEMP 'skill-hub-example'
-          & $engine -NoProfile -ExecutionPolicy Bypass -File skill-hub.ps1 index -Root $root -Hub $hub
+          Copy-Item -LiteralPath examples/skill-hub.demo.json -Destination skill-hub.config.json
+          & $engine -NoProfile -ExecutionPolicy Bypass -File skill-hub.ps1 index
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          & $engine -NoProfile -ExecutionPolicy Bypass -File skill-hub.ps1 doctor -Root $root -Hub $hub -Check -Json
-          exit $LASTEXITCODE
+          $report = & $engine -NoProfile -ExecutionPolicy Bypass -File skill-hub.ps1 doctor -Check -Json
+          if ($LASTEXITCODE -ne 0) { throw ($report -join [Environment]::NewLine) }
+          if (($report | ConvertFrom-Json).indexedCount -ne 3) { throw 'Expected three example skills.' }
