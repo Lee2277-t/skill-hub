@@ -241,9 +241,14 @@ try {
     } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
-    Assert-Test 'MCP stdio supports UTF-8 discovery and only exposes the two read-only tools' ($answers.Count -eq 6 -and
+    $mcpHandshakeOk = $answers.Count -eq 6 -and
         $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
-        ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false)
+        ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
+    if (-not $mcpHandshakeOk) {
+        $handshake = $answers | Select-Object -First 2 | ConvertTo-Json -Depth 8 -Compress
+        throw "Unexpected MCP handshake for PowerShell $($PSVersionTable.PSVersion). Response IDs: $($answers.id -join ','). Handshake: $handshake"
+    }
+    Assert-Test 'MCP stdio supports UTF-8 discovery and only exposes the two read-only tools' $mcpHandshakeOk
     Assert-Test 'MCP searches and reads selected skills from the configured index, with an empty no-match' ($match.skills[0].name -eq 'meeting-actions' -and
         $answers[3].result.content[0].text.Contains('[DEMO-MEETING]') -and $noMatch.skills.Count -eq 0)
     Assert-Test 'MCP rejects a file request that is not an indexed skill ID' ($answers[5].result.isError -eq $true)
