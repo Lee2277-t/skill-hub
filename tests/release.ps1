@@ -213,11 +213,32 @@ try {
         @{ jsonrpc = '2.0'; id = 4; method = 'tools/call'; params = @{ name = 'search_skills'; arguments = @{ query = '拉丁学名' } } }
         @{ jsonrpc = '2.0'; id = 5; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = '..\unrelated' } } }
     ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
-    $oldEncoding = $OutputEncoding
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    $start = New-Object Diagnostics.ProcessStartInfo
+    $start.FileName = $engine
+    $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $tool + '" mcp'
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardInput = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.StandardOutputEncoding = $utf8
+    $start.StandardErrorEncoding = $utf8
+    $process = [Diagnostics.Process]::Start($start)
     try {
-        $OutputEncoding = New-Object Text.UTF8Encoding($false)
-        $answers = @($requests | & $engine -NoProfile -ExecutionPolicy Bypass -File $tool mcp | ForEach-Object { ConvertFrom-Json -InputObject $_ })
-    } finally { $OutputEncoding = $oldEncoding }
+        $stdout = $process.StandardOutput.ReadToEndAsync()
+        $stderr = $process.StandardError.ReadToEndAsync()
+        $bytes = $utf8.GetBytes(($requests -join "`n") + "`n")
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.BaseStream.Close()
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            throw 'MCP did not exit after stdin closed.'
+        }
+        $errors = $stderr.GetAwaiter().GetResult()
+        if ($process.ExitCode -ne 0 -or $errors) { throw "MCP exited with code $($process.ExitCode): $errors" }
+        $answers = @($stdout.GetAwaiter().GetResult().TrimEnd() -split '\r?\n' | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
     Assert-Test 'MCP stdio supports UTF-8 discovery and only exposes the two read-only tools' ($answers.Count -eq 6 -and
