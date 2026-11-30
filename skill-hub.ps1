@@ -1367,7 +1367,8 @@ function Read-McpSkill {
 
 function Invoke-SkillMcp {
     $utf8 = New-Object Text.UTF8Encoding($false)
-    [Console]::InputEncoding = $utf8
+    # UTF-8 clients may emit a preamble before the first JSON-RPC message.
+    $stdin = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8, $false)
     [Console]::OutputEncoding = $utf8
     $readOnly = @{ readOnlyHint = $true; openWorldHint = $false }
     $mcpTools = @(
@@ -1382,7 +1383,7 @@ function Invoke-SkillMcp {
             annotations = $readOnly
         }
     )
-    while ($null -ne ($line = [Console]::ReadLine())) {
+    while ($null -ne ($line = $stdin.ReadLine())) {
         if (-not $line.Trim()) { continue }
         $response = @{ jsonrpc = '2.0'; id = $null }
         try { $message = ConvertFrom-Json -InputObject $line }
@@ -1437,6 +1438,7 @@ function Invoke-SkillMcp {
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
     }
+    $stdin.Dispose()
 }
 
 # ---------------------------------------------------------------- 入口

@@ -224,11 +224,16 @@ try {
     $start.RedirectStandardError = $true
     $start.StandardOutputEncoding = $utf8
     $start.StandardErrorEncoding = $utf8
-    $process = [Diagnostics.Process]::Start($start)
+    # .NET Framework can write a preamble when starting a redirected process.
+    $previousInputEncoding = [Console]::InputEncoding
+    try {
+        [Console]::InputEncoding = $utf8
+        $process = [Diagnostics.Process]::Start($start)
+    } finally { [Console]::InputEncoding = $previousInputEncoding }
     try {
         $stdout = $process.StandardOutput.ReadToEndAsync()
         $stderr = $process.StandardError.ReadToEndAsync()
-        $bytes = $utf8.GetBytes(($requests -join "`n") + "`n")
+        [byte[]]$bytes = [Text.Encoding]::UTF8.GetPreamble() + $utf8.GetBytes(($requests -join "`n") + "`n")
         $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
         $process.StandardInput.BaseStream.Close()
         if (-not $process.WaitForExit(30000)) {
