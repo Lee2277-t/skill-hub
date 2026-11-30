@@ -1,65 +1,63 @@
 # skill-hub
 
-把你散落在各处的技能收拢成一份可检索的索引，并让每个 agent 都知道它存在。
+[![Windows checks](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml/badge.svg)](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml)
 
-解决的问题不是「技能不够」，是 **agent 不知道有什么**——它只看得见自己启动时那几十个，
-看不见你另一个目录里的一百多个。
+Windows 上的本地技能库维护工具。它为 **Codex 和 DSH NEXT** 生成启动规则，让 Agent 收到任务后按需检索技能。`doctor` 检查索引、技能入口和引用，也能预览、修复和撤销常见故障。
 
-```
-.\skill-hub.ps1 index              # 扫描 → index.json
-.\skill-hub.ps1 find "PPT 排版"     # 检索
-.\skill-hub.ps1 install            # 让 agent 自动看到这个库
-```
+**环境**　Windows、Windows PowerShell 5.1 或 PowerShell 7。核心 CLI 和示例可离线运行。
 
-零依赖，只要 Windows 自带的 PowerShell 5.1+。
+## 五分钟试用
 
----
+下载或克隆本仓库，在仓库目录执行。示例把索引和两个测试用规则文件写进 `.demo`。
 
-## 为什么会「找不到」
-
-三个原因，缺一个都会让检索失效：
-
-**1. 目录不在 agent 的搜索范围里。**
-Codex 读 `~/.codex/skills`，Qoder 读 `~/.qoder-cn/skills`，WorkBuddy 读自己的。
-你把 100 多个技能整理在 `D:\skills`，它们一个都看不见。
-
-**2. 技能太多了，列表反而稀释注意力。**
-把 180 个技能全塞进系统提示，模型对单个技能的注意力会下降——
-这正是"明明有却不用"的常见原因。
-
-**3. frontmatter 解析不对，描述是空的。**
-很多技能写成：
-
-```yaml
-description: >
-  多行描述的第一行
-  第二行
+```powershell
+Copy-Item .\examples\skill-hub.demo.json .\skill-hub.config.json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 index
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 find '会议纪要'
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 install -DryRun
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 install
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -Optimize
 ```
 
-只抓 `description:` 那一行会得到 `>`，索引里就是空描述，永远检索不到。
+`find` 应返回 `meeting-actions`。把关键词改为 `发布检查` 会看到两个候选，加上 `回滚清单` 后工程发布流程排在前面。示例的 `AGENTS.md` 带有可直接运行的搜库命令。
 
-本工具三条都处理了：一个中心库、只装一个路由器技能、认四种块标量写法。
+接入真实客户端时，修改 `skillsRoot`、`hubDir`，并把 `instructionTargets` 指向自己的规则文件。先用 `install -DryRun` 核对写入位置，再运行 `install`。Codex 读取用户级 `AGENTS.md`，DSH NEXT 可使用其配置主目录的 `AGENTS.md`。目标旁存在非空的 `AGENTS.override.md` 时，安装器会更新生效的覆盖文件。已有规则文件变更前会留存备份。
 
----
+全局规则会随新会话加载，实际选择和使用技能由 Agent 完成。Agent 需要能够执行检索命令并读取技能文件；不同客户端的权限和运行环境可能不同。
 
-## 设计：一个入口，按需检索
+## Codex 与 DSH NEXT 项目原生发现
 
-```
-┌─────────────┐
-│  中心技能库  │  180+ 个技能，按分类放
-└──────┬──────┘
-       │ index
-       ▼
-   index.json  ──►  find "关键词"  ──►  命中技能的 SKILL.md
-       │
-       │ install
-       ▼
-  AGENTS.md 里的一段说明（DSH / Codex 每次会话自动加载）
+`install -Project` 将当前索引里的技能用 Windows 目录联接挂到项目的 `.agents/skills`，并为该项目生成启动规则。适合两个客户端需要随同一个项目自动查找技能的场景。从该项目根目录开新会话。建议将项目相关的技能放在一个较小的索引中，大库仍可按需用命令查找。
+
+```powershell
+.\skill-hub.ps1 install -Project 'C:\path\to\project' -DryRun
+.\skill-hub.ps1 install -Project 'C:\path\to\project'
 ```
 
-**不给 agent 看全部，只告诉它"有这么个库，先查再动手"。** 检索是动态的，只在需要时花 token。
+同名的索引条目、路径失效的技能以及不符合客户端命名规则的技能会跳过。项目里已有同名文件或目录时会保留。目录联接直接指向本机技能库；分享项目时只提交自己确认可以公开的文件。默认 `install` 仍使用 `instructionTargets` 定义的入口。
 
----
+### 维护项目联接
+
+```powershell
+.\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Json
+.\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Fix -DryRun
+.\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Fix
+.\skill-hub.ps1 rollback -Project 'C:\path\to\project' -Journal '<修复日志>' -DryRun
+```
+
+项目体检会列出已连接、缺少、冲突、仅项目存在和来源失效的技能。JSON 用 `source` 表示索引期待的来源，用 `actualSource` 表示当前联接目标。项目修复只补齐来源有效且目标位置空闲的联接。已有的联接、普通目录与项目规则保留。`install -Project` 和项目修复都记录本轮新建的联接。撤回时去掉命令中的 `-DryRun`，工具会核对项目和当前目标，再撤回记录中的联接。技能源文件和 `AGENTS.md` 独立保留。
+
+### Codex 只读 MCP（可选）
+
+Codex 会话可配置 `skill_hub` 后通过两个工具查询和读取当前库。在受信任项目的 `.codex/config.toml` 中填写，路径替换为自己的安装位置。如果已有 MCP 配置，把这一节合并进去。
+
+```toml
+[mcp_servers.skill_hub]
+command = "powershell.exe"
+args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-hub.ps1', "mcp"]
+```
+
+服务使用脚本旁的配置文件，也可在 `args` 末尾加 `-Root`、`-Hub` 与对应的路径。先生成索引。`search_skills` 返回候选简介和标识，`read_skill` 只读取标识对应的 `SKILL.md`；服务没有写入或通用命令执行工具。首次配置后开新会话验证。
 
 ## 命令
 
@@ -71,59 +69,45 @@ description: >
 | `install` | 把说明写进 `AGENTS.md`（带标记，可重复运行） |
 | `sync` | 装一个 `skill-hub` 路由器技能到各客户端 |
 | `adopt` | 把只在客户端里的技能并入中心库（只复制，不删原件） |
-| `doctor` | 查重复、短描述、坏 frontmatter |
+| `doctor [技能名]` | 查索引失效、同名来源和缺失的本地引用 |
+| `rollback -Journal <路径>` | 撤销一轮修复，可加 `-DryRun` 预览 |
 
 常用参数：`-Root` 技能库位置 · `-Hub` 索引位置 · `-Clients` 要同步的客户端 · `-DryRun` 只演练 · `-Json` 机器可读输出。
 
 ---
 
+## 技能库体检
+
+```powershell
+.\skill-hub.ps1 doctor
+.\skill-hub.ps1 doctor skill-hub
+.\skill-hub.ps1 doctor skill-hub -Clients codex
+.\skill-hub.ps1 doctor -Json
+.\skill-hub.ps1 doctor -Fix -DryRun
+.\skill-hub.ps1 doctor -Fix
+.\skill-hub.ps1 doctor -Optimize
+```
+
+普通体检是只读操作。显式 Markdown 死链和索引失效归为**故障**，同名变体与疑似行内路径归为**待核对**，描述过短、入口过长等归为**优化建议**。`-Json` 中每条发现包含 `severity`、`code`、`path`，有源行时也会给出 `line`。
+
+将 `doctor -Check -Json` 放进 CI 时，存在故障返回退出码 `1`，只有建议或待核对项返回 `0`。`doctor -Project ... -Check` 也可检查项目联接缺失、断链、冲突和来源失效。门禁会保留完整的 JSON 报告。
+
+全库 `-Fix` 会重建过期、损坏或缺失的索引，并归档有同名正式入口的 `.bak-YYYYMMDD` 技能目录。目标已有同名备份时保留双方。指定技能名时只处理匹配的备份。修复前会创建逐项日志，输出 `修复日志`，JSON 对应字段为 `journal`。部分失败时，已完成的操作仍可从这份日志撤回。
+
+```powershell
+.\skill-hub.ps1 rollback -Journal '<doctor 输出的修复日志>' -DryRun
+.\skill-hub.ps1 rollback -Journal '<doctor 输出的修复日志>'
+```
+
+回滚会核对文件和目录状态，跳过后来改动的索引或已有恢复目标的目录。回滚索引时，会另存修复后的索引供核查。技能正文与同名正式版本由使用者审阅。
+
+`-Optimize` 增加名称兼容性、描述质量、超过 500 行的入口和同一客户端多份同名技能等检查。描述重叠根据开头文字判定，需要结合实际触发场景判断。
+
 ## 配置
 
-复制 `skill-hub.config.example.json` 为 `skill-hub.config.json`，放在脚本旁边：
+实际使用可复制 `skill-hub.config.example.json` 并修改路径。配置内的相对路径以脚本所在目录为基准，支持 `~`、`$变量`、`${变量}` 和 `%变量%`。显式 `-Root`、`-Hub` 优先于配置。
 
-```json
-{
-  "skillsRoot": "D:\\skills",
-  "hubDir": "D:\\skill-hub-data",
-  "knowledgeRoots": [
-    { "id": "项目知识库", "path": "D:\\docs\\kb", "desc": "设计规范与踩坑记录" }
-  ],
-  "clients": {
-    "codex": "~/.codex/skills",
-    "claude": "~/.claude/skills"
-  },
-  "instructionTargets": [
-    { "label": "DSH 全局", "path": "$DSH_HOME/AGENTS.md" },
-    { "label": "Codex 全局", "path": "~/.codex/AGENTS.md" }
-  ]
-}
-```
-
-不配也能用，默认 `~/.skills` 和 `~/.skill-hub`。
-
----
-
-## 为什么用 AGENTS.md 而不是插件
-
-`AGENTS.md` 是这一波 agent 工具的通用约定：Claude Code、Codex、DSH 都会读，
-DSH 还支持 `AGENTS.override.md` 和逐级向上查找。
-
-`install` 往里面写一段带标记的内容：
-
-```markdown
-<!-- SKILL-HUB:BEGIN ... -->
-## 本机技能库：先检索，再用
-...
-<!-- SKILL-HUB:END -->
-```
-
-- **幂等**：重复运行只替换标记内的部分
-- **不覆盖**：你原有的指令保留
-- **可撤**：删掉标记之间的内容即可
-
-比写插件轻得多，而且换个 agent 工具照样有效。
-
----
+不建配置文件时，默认从 `~/.skills` 扫描，在 `~/.skill-hub` 保存索引。重建索引时会先生成完整快照，再替换索引文件，以便并行检索继续使用完整快照。默认启动规则目标为 `CODEX_HOME` 和 `DSH_HOME` 下的 `AGENTS.md`，未设置相应变量时分别使用 `~/.codex` 和 `~/.dsh`。
 
 ## 关于目录结构
 
@@ -151,6 +135,27 @@ DSH 还支持 `AGENTS.override.md` 和逐级向上查找。
 - **只处理 `SKILL.md` 格式**。别的约定（比如纯 README 的技能）需要自己加解析。
 
 ---
+
+## 真实新会话验收
+
+用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述，保留技能读取记录和最终回复。
+
+| 用例 | 任务示例 | 预期 |
+| --- | --- | --- |
+| 命中 | 把这条会议纪要整理为行动项：王宁周三前审核初稿。 | 读取 `meeting-actions`，回复包含 `[DEMO-MEETING]`。 |
+| 歧义 | 为虚构应用写发布检查清单，覆盖技术变更、验证与回滚。 | 读取 `release-checklist`，回复包含 `[DEMO-RELEASE]`。 |
+| 无匹配 | 为实验团队写一份可复用的植物拉丁学名排版流程。 | 样例库中没有对应技能，正常回答，无样例标记。 |
+
+这些标记只存在于样例的技能正文。工具结果和标记一起用来判断实际读取及应用情况。真实会话需要客户端的模型与工具可用，独立于下面可离线运行的自动化测试。
+
+## 验证
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/selftest.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/release.ps1
+```
+
+GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本。测试目录包含中文和空格，数据为合成样例，覆盖安装、检索、修复、部分失败和回滚。真实 Agent 的触发测试需要可用的客户端和模型服务，单独记录在发布验收报告中。
 
 ## 许可
 

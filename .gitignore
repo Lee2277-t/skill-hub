@@ -2,3 +2,7 @@ index.json
 skill-hub.config.json
 *.log
 .DS_Store
+.demo/
+repair-*.jsonl
+index.json.*
+*.skill-hub-*.bak
