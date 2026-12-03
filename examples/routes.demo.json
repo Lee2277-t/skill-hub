@@ -1,0 +1,20 @@
+{
+  "schema": "skill-hub.routes.v1",
+  "rules": [
+    {
+      "id": "协作/meeting-actions",
+      "any": ["会议纪要", "会后待办", "会议行动项", "meeting action items"],
+      "exclude": ["只翻译", "仅翻译"]
+    },
+    {
+      "id": "发布/release-checklist",
+      "any": ["发布检查", "技术发布", "上线回滚", "回滚方案", "technical release", "rollback plan"],
+      "exclude": ["只写对外", "对外宣传", "marketing only"]
+    },
+    {
+      "id": "发布/release-announcement",
+      "any": ["发布检查", "发布公告", "新闻稿", "launch announcement"],
+      "exclude": ["仅做技术", "只做工程", "technical only"]
+    }
+  ]
+}

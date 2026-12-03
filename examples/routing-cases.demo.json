@@ -1,0 +1,15 @@
+{
+  "schema": "skill-hub.routing-cases.v1",
+  "cases": [
+    {"name":"continuous Chinese","task":"把这段讨论整理成会后待办，标上负责人和时间。","status":"matched","ids":["协作/meeting-actions"]},
+    {"name":"meeting wording","task":"把这条会议纪要压缩为三条行动。","status":"matched","ids":["协作/meeting-actions"]},
+    {"name":"translation veto","task":"这份会议纪要只翻译成英文。","status":"no-match","ids":[]},
+    {"name":"technology wording","task":"今晚做技术发布，写一下验证和回滚方案。","status":"matched","ids":["发布/release-checklist"]},
+    {"name":"marketing wording","task":"帮我起草新版的发布公告。","status":"matched","ids":["发布/release-announcement"]},
+    {"name":"shared phrase","task":"发布检查","status":"ambiguous","ids":["发布/release-announcement","发布/release-checklist"]},
+    {"name":"technology veto","task":"做下发布检查，仅做技术验收。","status":"matched","ids":["发布/release-checklist"]},
+    {"name":"marketing veto","task":"需要发布检查，只写对外发布文案。","status":"matched","ids":["发布/release-announcement"]},
+    {"name":"full width input","task":"ＴＥＣＨＮＩＣＡＬ ＲＥＬＥＡＳＥ","status":"matched","ids":["发布/release-checklist"]},
+    {"name":"unrelated task","task":"为实验团队写植物拉丁学名排版流程。","status":"no-match","ids":[]}
+  ]
+}

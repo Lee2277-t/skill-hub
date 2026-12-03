@@ -33,12 +33,15 @@ param(
     [switch]$Check,
     [string]$Journal = '',
     [string]$Project = '',
+    [string]$Routes = '',
     [switch]$Prune,
     [switch]$All,
     [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell can omit Get-FileHash during module auto-loading in redirected hosts.
+if ($PSVersionTable.PSVersion.Major -lt 6) { Import-Module Microsoft.PowerShell.Utility }
 $script:DoctorClientsSpecified = $PSBoundParameters.ContainsKey('Clients')
 $explicitRoot = $PSBoundParameters.ContainsKey('Root')
 $explicitHub = $PSBoundParameters.ContainsKey('Hub')
@@ -47,7 +50,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.0.0'
+$script:Version = '1.1.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -80,6 +83,11 @@ if (Test-Path -LiteralPath $script:ConfigPath) {
 if ($script:Config) {
     if ($script:Config.hubDir -and -not $explicitHub) { $script:Hub = Expand-PathTemplate $script:Config.hubDir }
     if ($script:Config.skillsRoot -and -not $explicitRoot) { $Root = Expand-PathTemplate $script:Config.skillsRoot }
+}
+$script:RoutesPath = if ($Routes) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Routes)
+} elseif ($script:Config -and $script:Config.routes) {
+    Expand-PathTemplate $script:Config.routes
 }
 if (-not $Root -or -not $script:Hub) { throw '技能库根目录或索引目录的路径变量没有设置。' }
 $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
@@ -428,6 +436,105 @@ function Invoke-Find {
     }
 }
 
+function Read-RouteRules {
+    param($Index)
+    if (-not $script:RoutesPath) { throw 'Configure routes or provide -Routes.' }
+    $policy = [IO.File]::ReadAllText($script:RoutesPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($policy.schema -cne 'skill-hub.routes.v1' -or $policy.rules -isnot [array] -or -not $policy.rules.Count) {
+        throw 'Expected a skill-hub.routes.v1 document with a nonempty rules array.'
+    }
+    $seen = @{}
+    foreach ($rule in $policy.rules) {
+        $unknown = @($rule.PSObject.Properties.Name | Where-Object { $_ -notin @('id', 'any', 'exclude') })
+        if ($unknown.Count -or $rule.id -isnot [string] -or -not $rule.id.Trim() -or $rule.any -isnot [array] -or
+            -not $rule.any.Count -or ($null -ne $rule.exclude -and $rule.exclude -isnot [array])) {
+            throw 'Invalid route rule. Use id, any, and optional exclude.'
+        }
+        $id = $rule.id.Replace('/', '\')
+        if ($seen.ContainsKey($id)) { throw "Duplicate route rule: $id" }
+        $seen[$id] = $true
+        $directory = if ($id -ceq '.') { '' } else { $id }
+        $skill = @($Index.skills | Where-Object dir -CEQ $directory)
+        if ($skill.Count -ne 1) { throw "Route id does not identify one indexed skill: $id" }
+        if ($skill[0].hash -isnot [string] -or $skill[0].hash -notmatch '\A[a-f0-9]{64}\z') {
+            throw "Indexed skill is missing a valid SHA-256 digest: $id"
+        }
+        $vetoes = if ($null -eq $rule.exclude) { @() } else { $rule.exclude }
+        foreach ($phrase in (@($rule.any) + @($vetoes))) {
+            if ($phrase -isnot [string] -or $phrase.Trim().Length -lt 2) { throw "Route phrases must have at least two characters: $id" }
+        }
+        [pscustomobject]@{ id = $id; skill = $skill[0]; any = $rule.any; exclude = $vetoes }
+    }
+}
+
+function Find-RoutePhrases {
+    param([string]$Text, [string[]]$Phrases)
+    foreach ($phrase in $Phrases) {
+        if ($Text.IndexOf($phrase.Trim().Normalize([Text.NormalizationForm]::FormKC), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $phrase }
+    }
+}
+
+function Get-RouteDecision {
+    param([string]$Task, [object[]]$Rules)
+    if (-not $Task.Trim() -or $Task.Length -gt 4096) { throw 'Task must be 1 to 4096 characters.' }
+    $text = $Task.Normalize([Text.NormalizationForm]::FormKC)
+    $eligible = [Collections.Generic.List[object]]::new()
+    $excluded = [Collections.Generic.List[object]]::new()
+    foreach ($rule in $Rules) {
+        $terms = @(Find-RoutePhrases $text $rule.any)
+        if (-not $terms.Count) { continue }
+        $vetoes = @(Find-RoutePhrases $text $rule.exclude)
+        if ($vetoes.Count) {
+            $excluded.Add(@{ id = $rule.id; matched = $terms; excludedBy = $vetoes })
+        } else {
+            $eligible.Add(@{ id = $rule.id; name = $rule.skill.name; sha256 = $rule.skill.hash; matched = $terms })
+        }
+    }
+    $status = switch ($eligible.Count) { 0 { 'no-match' }; 1 { 'matched' }; default { 'ambiguous' } }
+    $selected = if ($status -eq 'matched') { $eligible[0] }
+    return [pscustomobject]@{
+        status = $status
+        selected = $selected
+        candidates = $eligible.ToArray()
+        excluded = $excluded.ToArray()
+    }
+}
+
+function Get-RouteIndex {
+    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw 'Run index before routing.' }
+    $idx = Read-IndexSnapshot
+    if (-not $idx.root -or [IO.Path]::GetFullPath($idx.root).TrimEnd('\') -ine $Root.TrimEnd('\')) {
+        throw 'The index belongs to a different skill root. Select the correct -Root or rebuild the index.'
+    }
+    return $idx
+}
+
+function Invoke-RouteCheck {
+    param([string]$File, [object[]]$Rules)
+    if (-not $File) { throw 'Provide a routing cases file.' }
+    $set = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($File), [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($set.schema -cne 'skill-hub.routing-cases.v1' -or $set.cases -isnot [array] -or -not $set.cases.Count) {
+        throw 'Expected a skill-hub.routing-cases.v1 document with a nonempty cases array.'
+    }
+    $seen = @{}
+    $results = @(foreach ($case in $set.cases) {
+        if ($case.name -isnot [string] -or -not $case.name.Trim() -or $seen.ContainsKey($case.name) -or $case.task -isnot [string] -or
+            $case.status -cnotin @('matched', 'ambiguous', 'no-match') -or $case.ids -isnot [array]) { throw 'Invalid or duplicate routing case.' }
+        $seen[$case.name] = $true
+        $result = Get-RouteDecision $case.task $Rules
+        $expected = @($case.ids | ForEach-Object {
+            if ($_ -isnot [string] -or -not $_.Trim()) { throw 'Case ids must be nonempty strings.' }
+            $_.Replace('/', '\')
+        })
+        $actual = @($result.candidates | ForEach-Object { $_.id })
+        $same = @(Compare-Object -CaseSensitive -ReferenceObject $expected -DifferenceObject $actual).Count -eq 0
+        [pscustomobject]@{ name = $case.name; ok = ($same -and $result.status -ceq $case.status)
+            expectedStatus = $case.status; expectedIds = $expected; decision = $result }
+    })
+    $failed = @($results | Where-Object { -not $_.ok }).Count
+    return [pscustomobject]@{ ok = $failed -eq 0; passed = $results.Count - $failed; failed = $failed; cases = $results }
+}
+
 # ---------------------------------------------------------------- list
 
 function Invoke-List {
@@ -521,13 +628,19 @@ function Invoke-Sync {
 function Get-RouterInstructions {
     param([switch]$NativeProject)
 
-    $projectLine = if ($NativeProject) { '项目技能从 `.agents/skills` 发现。优先选择这里的匹配技能，读完正文后再应用。同名或多个候选时，根据完整路径和任务范围选择。原生搜索可用时先查；若结果未包含项目的相关技能，再查下方索引。' + "`n`n" }
+    $projectLine = if ($NativeProject -and $script:RoutesPath) { '项目技能从 `.agents/skills` 读取。路由已给出唯一匹配时，只读取该项目技能。规则未覆盖任务时，可以使用原生搜索，并排除明确被规则排除的技能。' + "`n`n" }
+    elseif ($NativeProject) { '项目技能从 `.agents/skills` 发现。优先选择这里的匹配技能，读完正文后再应用。同名或多个候选时，根据完整路径和任务范围选择。原生搜索可用时先查；若结果未包含项目的相关技能，再查下方索引。' + "`n`n" }
     $scriptArgument = "'" + $PSCommandPath.Replace("'", "''") + "'"
     $hubArgument = "'" + $script:Hub.Replace("'", "''") + "'"
+    $rootArgument = "'" + $Root.Replace("'", "''") + "'"
+    $routing = if ($script:RoutesPath) {
+        $routesArgument = "'" + $script:RoutesPath.Replace("'", "''") + "'"
+        "已配置任务路由。先用 MCP route_task 传入完整任务；命中时用 selected.id 和 selected.sha256 作为 read_skill 的 id 与 expectedSha256。MCP 不可用但可运行终端时，先运行 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '完整任务' -Root $rootArgument -Hub $hubArgument -Routes $routesArgument -Json，再按结果读取项目技能。遇到 ambiguous 时只从返回的候选消歧。后续检索时排除 excluded 中的技能。"
+    } else { '收到适合复用技能的任务时，若已连接 skill_hub MCP，先调用 search_skills 查询配置的技能库，再用 read_skill 打开最合适的结果。' }
     @"
 ## 本机技能库：先检索，再用
 
-收到适合复用技能的任务时，若已连接 skill_hub MCP，先调用 search_skills 查询配置的技能库，再用 read_skill 打开最合适的结果。
+$routing
 
 ${projectLine}收到新对话的第一个实际任务时，按任务决定要不要查技能。会议纪要、行动项、文档加工、代码审查、发布检查、排错和设计都先查。用户点名技能时优先读取该技能；其他适用任务先提取两三个具体关键词，把检索作为第一步：
 
@@ -1347,7 +1460,7 @@ function Invoke-Doctor {
 # ---------------------------------------------------------------- read-only MCP
 
 function Read-McpSkill {
-    param($Index, [string]$Id)
+    param($Index, [string]$Id, [string]$ExpectedSha256)
 
     $directory = if ($Id -ceq '.') { '' } else { $Id }
     $skill = @($Index.skills | Where-Object dir -CEQ $directory)
@@ -1362,7 +1475,13 @@ function Read-McpSkill {
     for ($part = $item; $part -and $part.FullName.TrimEnd('\') -ine $rootPath; $part = (Get-Item -LiteralPath (Split-Path -Parent $part.FullName) -Force)) {
         if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'MCP 不读取库内的链接或重解析点。' }
     }
-    return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8)
+    if (-not $ExpectedSha256) { return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) }
+    $bytes = [IO.File]::ReadAllBytes($file)
+    $hasher = [Security.Cryptography.SHA256]::Create()
+    try { $digest = [BitConverter]::ToString($hasher.ComputeHash($bytes)).Replace('-', '') }
+    finally { $hasher.Dispose() }
+    if ($digest -ine $ExpectedSha256) { throw 'Skill content changed after indexing. Rebuild the index and route again.' }
+    return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)
 }
 
 function Invoke-SkillMcp {
@@ -1379,10 +1498,17 @@ function Invoke-SkillMcp {
         }
         @{
             name = 'read_skill'; description = 'Read the full SKILL.md for a candidate ID returned by search_skills. Apply the steps relevant to the user task.'
-            inputSchema = @{ type = 'object'; properties = @{ id = @{ type = 'string'; minLength = 1 } }; required = @('id'); additionalProperties = $false }
+            inputSchema = @{ type = 'object'; properties = @{ id = @{ type = 'string'; minLength = 1 }; expectedSha256 = @{ type = 'string'; pattern = '^[a-fA-F0-9]{64}$' } }; required = @('id'); additionalProperties = $false }
             annotations = $readOnly
         }
     )
+    if ($script:RoutesPath) {
+        $mcpTools += @{
+            name = 'route_task'; description = 'Resolve a full task prompt using configured inclusion and exclusion phrases. When matched, pass selected.id and selected.sha256 to read_skill. Check candidates when ambiguous.'
+            inputSchema = @{ type = 'object'; properties = @{ task = @{ type = 'string'; minLength = 1; maxLength = 4096 } }; required = @('task'); additionalProperties = $false }
+            annotations = $readOnly
+        }
+    }
     while ($null -ne ($line = $stdin.ReadLine())) {
         if (-not $line.Trim()) { continue }
         $response = @{ jsonrpc = '2.0'; id = $null }
@@ -1427,7 +1553,14 @@ function Invoke-SkillMcp {
                         }
                         'read_skill' {
                             if ($arguments.id -isnot [string] -or -not $arguments.id) { throw '请提供检索返回的技能 id。' }
-                            $body = Read-McpSkill -Index $index -Id $arguments.id
+                            if ($null -ne $arguments.expectedSha256 -and ($arguments.expectedSha256 -isnot [string] -or
+                                $arguments.expectedSha256 -notmatch '^[a-f0-9]{64}$')) { throw 'expectedSha256 must be a SHA-256 hex digest.' }
+                            $body = Read-McpSkill -Index $index -Id $arguments.id -ExpectedSha256 $arguments.expectedSha256
+                        }
+                        'route_task' {
+                            if ($arguments.task -isnot [string]) { throw 'Provide a task string.' }
+                            $decision = Get-RouteDecision $arguments.task @(Read-RouteRules $index)
+                            $body = ConvertTo-Json -InputObject $decision -Depth 8 -Compress
                         }
                         default { throw '未知工具。' }
                     }
@@ -1449,6 +1582,8 @@ skill-hub v$script:Version
 
   skill-hub.ps1 index            扫描技能库，生成 index.json
   skill-hub.ps1 find <关键词>     检索技能与知识库
+  skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-Json]  判定技能路由
+  skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
@@ -1465,7 +1600,7 @@ skill-hub v$script:Version
   -Root <路径>      技能库根目录（默认 ~/.skills）
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
-  -Json             find/index/doctor/rollback 输出 JSON
+  -Json             find/index/route-check/doctor/rollback 输出 JSON
   -Check            doctor 发现故障时返回退出码 1
   -DryRun           只演练
 "@ -ForegroundColor Gray
@@ -1474,6 +1609,20 @@ skill-hub v$script:Version
 switch ($Command.ToLower()) {
     'index' { Invoke-Index }
     'find' { Invoke-Find }
+    'route' { Get-RouteDecision ($Query -join ' ') @(Read-RouteRules (Get-RouteIndex)) | ConvertTo-Json -Depth 8 }
+    'route-check' {
+        if (@($Query).Count -ne 1) { throw 'Provide one routing cases file.' }
+        $report = Invoke-RouteCheck $Query[0] @(Read-RouteRules (Get-RouteIndex))
+        if ($Json) { ConvertTo-Json -InputObject $report -Depth 9 }
+        else {
+            Write-Host "$($report.passed) passed, $($report.failed) failed"
+            $report.cases | Where-Object { -not $_.ok } | ForEach-Object {
+                $ids = $_.decision.candidates.id -join ', '
+                Write-Bad "$($_.name) expected $($_.expectedStatus) [$($_.expectedIds -join ', ')], got $($_.decision.status) [$ids]"
+            }
+        }
+        if (-not $report.ok) { exit 1 }
+    }
     'list' { Invoke-List }
     'sync' { Invoke-Sync }
     'doctor' { if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor } }

@@ -1,4 +1,5 @@
 ﻿$ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 6) { Import-Module Microsoft.PowerShell.Utility }
 $release = Split-Path -Parent $PSScriptRoot
 $engine = (Get-Process -Id $PID).Path
 $temp = (Get-Item -LiteralPath $env:TEMP).FullName
@@ -205,6 +206,23 @@ try {
     foreach ($item in (Get-ChildItem -LiteralPath $projectSkills -Directory | Where-Object LinkType -eq 'Junction')) {
         [IO.Directory]::Delete($item.FullName)
     }
+    $routingCases = Join-Path $work 'examples/routing-cases.demo.json'
+    $beforeRouting = (Get-FileHash -LiteralPath $indexPath).Hash
+    $routeCheck = Run-Hub @('route-check', $routingCases, '-Json') | ConvertFrom-Json
+    Assert-Test 'Bundled full-task routes pass, report an explicit veto, and leave the index intact' (
+        $routeCheck.ok -and $routeCheck.passed -eq 10 -and (Get-FileHash -LiteralPath $indexPath).Hash -eq $beforeRouting -and
+        ($routeCheck.cases | Where-Object name -eq 'translation veto').decision.excluded[0].excludedBy -contains '只翻译')
+    $wrongCases = Get-Content -LiteralPath $routingCases -Raw -Encoding UTF8 | ConvertFrom-Json
+    $wrongCases.cases[0].status = 'no-match'
+    $wrongCases.cases[0].ids = @()
+    $wrongPath = Join-Path $work 'wrong cases.json'
+    Write-Text $wrongPath (ConvertTo-Json -InputObject $wrongCases -Depth 8)
+    $failed = Run-Hub -Arguments @('route-check', $wrongPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Route regression returns a failing exit code and identifies the changed decision' ($failed.failed -eq 1 -and -not $failed.cases[0].ok)
+    $task = '把这段讨论整理成会后待办，标上负责人和时间。'
+    $cliRoute = Run-Hub @('route', $task, '-Json') | ConvertFrom-Json
+    $oldRelease = Run-Hub @('route', '今晚做技术发布，写一下验证和回滚方案。', '-Json') | ConvertFrom-Json
+    [IO.File]::AppendAllText((Join-Path $work 'examples/skills/发布/release-checklist/SKILL.md'), 'modified after routing')
     $requests = @(
         @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
         @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
@@ -212,6 +230,9 @@ try {
         @{ jsonrpc = '2.0'; id = 3; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = '协作\meeting-actions' } } }
         @{ jsonrpc = '2.0'; id = 4; method = 'tools/call'; params = @{ name = 'search_skills'; arguments = @{ query = '拉丁学名' } } }
         @{ jsonrpc = '2.0'; id = 5; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = '..\unrelated' } } }
+        @{ jsonrpc = '2.0'; id = 6; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = $task } } }
+        @{ jsonrpc = '2.0'; id = 7; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $cliRoute.selected.id; expectedSha256 = $cliRoute.selected.sha256 } } }
+        @{ jsonrpc = '2.0'; id = 8; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $oldRelease.selected.id; expectedSha256 = $oldRelease.selected.sha256 } } }
     ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
     $utf8 = New-Object Text.UTF8Encoding($false)
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -246,17 +267,25 @@ try {
     } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
-    $mcpHandshakeOk = $answers.Count -eq 6 -and
+    $mcpHandshakeOk = $answers.Count -eq 9 -and
         $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
-        ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
+        ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill,route_task' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
     if (-not $mcpHandshakeOk) {
         $handshake = $answers | Select-Object -First 2 | ConvertTo-Json -Depth 8 -Compress
         throw "Unexpected MCP handshake for PowerShell $($PSVersionTable.PSVersion). Response IDs: $($answers.id -join ','). Handshake: $handshake"
     }
-    Assert-Test 'MCP stdio supports UTF-8 discovery and only exposes the two read-only tools' $mcpHandshakeOk
+    Assert-Test 'MCP stdio supports UTF-8 discovery and exposes read-only tools' $mcpHandshakeOk
     Assert-Test 'MCP searches and reads selected skills from the configured index, with an empty no-match' ($match.skills[0].name -eq 'meeting-actions' -and
         $answers[3].result.content[0].text.Contains('[DEMO-MEETING]') -and $noMatch.skills.Count -eq 0)
     Assert-Test 'MCP rejects a file request that is not an indexed skill ID' ($answers[5].result.isError -eq $true)
+    $mcpRoute = $answers[6].result.content[0].text | ConvertFrom-Json
+    Assert-Test 'MCP and CLI return the same route and pinned read returns matching skill content' (
+        $mcpRoute.status -eq $cliRoute.status -and $mcpRoute.selected.id -ceq $cliRoute.selected.id -and
+        $mcpRoute.selected.sha256 -ceq $cliRoute.selected.sha256 -and
+        $answers[7].result.content[0].text.Contains('[DEMO-MEETING]'))
+    Assert-Test 'Pinned MCP read blocks skill content edited since the routing decision' (
+        $answers[8].result.isError -and $answers[8].result.content[0].text -match 'changed after indexing' -and
+        $answers[8].result.content[0].text -notmatch 'modified after routing')
     Write-Host "Passed $checks release checks."
 } finally {
     if (Test-Path -LiteralPath $work -PathType Container) {

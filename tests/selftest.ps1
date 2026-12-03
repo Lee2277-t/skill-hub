@@ -1,5 +1,6 @@
 ﻿# skill-hub 自测：在临时目录里造技能库，验证索引、检索、块标量解析、护栏。
 $ErrorActionPreference = 'Stop'
+if ($PSVersionTable.PSVersion.Major -lt 6) { Import-Module Microsoft.PowerShell.Utility }
 $script:Pass = 0
 $script:Fail = 0
 

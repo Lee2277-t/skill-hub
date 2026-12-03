@@ -1,6 +1,7 @@
 {
   "skillsRoot": "./examples/skills",
   "hubDir": "./.demo/index",
+  "routes": "./examples/routes.demo.json",
   "clients": {
     "codex": "./.demo/codex/skills",
     "dsh": "./.demo/dsh/skills"

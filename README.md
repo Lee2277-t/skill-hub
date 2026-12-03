@@ -65,6 +65,8 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 |---|---|
 | `index` | 扫描技能库，生成 `index.json` |
 | `find <关键词...>` | 检索技能与知识库，按相关度排序 |
+| `route <完整任务>` | 按配置的任务短语和排除词给出唯一命中、歧义或无匹配 |
+| `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
 | `list` | 按分类列出全部 |
 | `install` | 把说明写进 `AGENTS.md`（带标记，可重复运行） |
 | `sync` | 装一个 `skill-hub` 路由器技能到各客户端 |
@@ -126,9 +128,23 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 
 ---
 
+## 用完整任务匹配技能
+
+把项目里已经确认的术语记录在规则文件中，通过配置的 `routes` 或命令行的 `-Routes` 指向它。规则文件跟项目一起管理，用相对于技能库的 ID 指定入口。下面的示例使用仓库随附的合成技能。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 index -Root examples/skills -Hub .demo/index
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route '把会后待办按负责人整理一下。' -Root examples/skills -Hub .demo/index -Routes examples/routes.demo.json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-check examples/routing-cases.demo.json -Root examples/skills -Hub .demo/index -Routes examples/routes.demo.json -Json
+```
+
+命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文及全角英文。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
+
+配置了规则的 MCP 会公开 `route_task`。唯一命中后，把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。读取时会重新核对正文；文件在检索后被改动时，重建索引并复验路由。项目安装会把路由入口写入启动说明。随包的 10 个例子涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
+
 ## 已知限制
 
-- **关键词匹配，不是语义检索**。中文同义词（"抠图" vs "去背景"）要在查询里都给。
+- `find` 按关键词匹配。需要在完整任务中识别同义词时，在规则文件中列出项目实际用的短语。
 - **知识库只索引标题**，没有做正文全文检索。
 - **`sync` 不删东西**。客户端里同名的真实目录会被记为"冲突"并跳过，
   避免误删你改过的版本。
