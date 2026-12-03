@@ -35,6 +35,8 @@ param(
     [string]$Project = '',
     [string]$Routes = '',
     [string]$ProposedRoutes = '',
+    [string]$ExpectedSha256 = '',
+    [string]$Evidence = '',
     [switch]$Prune,
     [switch]$All,
     [switch]$Force
@@ -51,7 +53,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.2.0'
+$script:Version = '1.3.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -710,15 +712,31 @@ function Invoke-Sync {
 function Get-RouterInstructions {
     param([switch]$NativeProject)
 
-    $projectLine = if ($NativeProject -and $script:RoutesPath) { '项目技能从 `.agents/skills` 读取。路由已给出唯一匹配时，只读取该项目技能。规则未覆盖任务时，可以使用原生搜索，并排除明确被规则排除的技能。' + "`n`n" }
-    elseif ($NativeProject) { '项目技能从 `.agents/skills` 发现。优先选择这里的匹配技能，读完正文后再应用。同名或多个候选时，根据完整路径和任务范围选择。原生搜索可用时先查；若结果未包含项目的相关技能，再查下方索引。' + "`n`n" }
     $scriptArgument = "'" + $PSCommandPath.Replace("'", "''") + "'"
     $hubArgument = "'" + $script:Hub.Replace("'", "''") + "'"
     $rootArgument = "'" + $Root.Replace("'", "''") + "'"
-    $routing = if ($script:RoutesPath) {
+    if ($script:RoutesPath) {
         $routesArgument = "'" + $script:RoutesPath.Replace("'", "''") + "'"
-        "已配置任务路由。先用 MCP route_task 传入完整任务；命中时用 selected.id 和 selected.sha256 作为 read_skill 的 id 与 expectedSha256。MCP 不可用但可运行终端时，先运行 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '完整任务' -Root $rootArgument -Hub $hubArgument -Routes $routesArgument -Json，再按结果读取项目技能。遇到 ambiguous 时只从返回的候选消歧。后续检索时排除 excluded 中的技能。"
-    } else { '收到适合复用技能的任务时，若已连接 skill_hub MCP，先调用 search_skills 查询配置的技能库，再用 read_skill 打开最合适的结果。' }
+        $nativeFallback = if ($NativeProject) { '只能使用原生技能工具时，从项目的 .agents/skills 发现匹配技能。多个技能都可能适用且用户还未明确范围时，先询问再应用。' }
+        return @"
+## 本机技能库：先按任务路由
+
+在会议、文档、发布、排错、设计等可复用任务中，**把完整用户任务送进路由，然后再读取技能**。这个步骤先于关键词搜索和客户端原生技能发现。
+
+- 有 MCP 时先调用 route_task。唯一命中时，把 selected.id 和 selected.sha256 传给 read_skill 的 id 和 expectedSha256。
+- 有终端时按以下顺序执行。替换完整任务、技能 ID 和哈希。唯一命中时用同一次路由返回的 ID 和哈希。用单引号包住字面值，值中的单引号要加倍。
+
+``````powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '完整任务' -Root $rootArgument -Hub $hubArgument -Routes $routesArgument -Json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument read '技能 ID' -ExpectedSha256 'SHA-256' -Root $rootArgument -Hub $hubArgument
+``````
+
+- ambiguous 只在 candidates 中按用户任务消歧，并使用选中候选的 id 和 sha256。仍无法判断时询问。no-match 时可继续通常流程。任何后续检索都跳过 excluded 中的技能。
+- $nativeFallback 读完技能正文后应用相关步骤。用户点名时可读取指定技能。问候、计算和闲聊可直接回答。
+"@
+    }
+    $projectLine = if ($NativeProject) { '项目技能从 `.agents/skills` 发现。优先选择这里的匹配技能，读完正文后再应用。同名或多个候选时，根据完整路径和任务范围选择。原生搜索可用时先查；若结果未包含项目的相关技能，再查下方索引。' + "`n`n" }
+    $routing = '收到适合复用技能的任务时，若已连接 skill_hub MCP，先调用 search_skills 查询配置的技能库，再用 read_skill 打开最合适的结果。'
     @"
 ## 本机技能库：先检索，再用
 
@@ -1541,7 +1559,7 @@ function Invoke-Doctor {
 
 # ---------------------------------------------------------------- read-only MCP
 
-function Read-McpSkill {
+function Read-IndexedSkill {
     param($Index, [string]$Id, [string]$ExpectedSha256)
 
     $directory = if ($Id -ceq '.') { '' } else { $Id }
@@ -1555,7 +1573,7 @@ function Read-McpSkill {
     $item = Get-Item -LiteralPath $file -Force
     if ($item.PSIsContainer -or $item.Length -gt 262144) { throw 'SKILL.md 需要是小于 256 KiB 的普通文件。' }
     for ($part = $item; $part -and $part.FullName.TrimEnd('\') -ine $rootPath; $part = (Get-Item -LiteralPath (Split-Path -Parent $part.FullName) -Force)) {
-        if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'MCP 不读取库内的链接或重解析点。' }
+        if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '技能读取不接受库内的链接或重解析点。' }
     }
     if (-not $ExpectedSha256) { return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) }
     $bytes = [IO.File]::ReadAllBytes($file)
@@ -1567,6 +1585,8 @@ function Read-McpSkill {
 }
 
 function Invoke-SkillMcp {
+    param([IO.StreamWriter]$EvidenceWriter)
+
     $utf8 = New-Object Text.UTF8Encoding($false)
     # UTF-8 clients may emit a preamble before the first JSON-RPC message.
     $stdin = [IO.StreamReader]::new([Console]::OpenStandardInput(), [Text.Encoding]::UTF8, $false)
@@ -1579,7 +1599,7 @@ function Invoke-SkillMcp {
             annotations = $readOnly
         }
         @{
-            name = 'read_skill'; description = 'Read the full SKILL.md for a candidate ID returned by search_skills. Apply the steps relevant to the user task.'
+            name = 'read_skill'; description = 'Read the full SKILL.md for a candidate returned by route_task or search_skills. For route_task use the returned SHA-256 as expectedSha256.'
             inputSchema = @{ type = 'object'; properties = @{ id = @{ type = 'string'; minLength = 1 }; expectedSha256 = @{ type = 'string'; pattern = '^[a-fA-F0-9]{64}$' } }; required = @('id'); additionalProperties = $false }
             annotations = $readOnly
         }
@@ -1590,6 +1610,11 @@ function Invoke-SkillMcp {
             inputSchema = @{ type = 'object'; properties = @{ task = @{ type = 'string'; minLength = 1; maxLength = 4096 } }; required = @('task'); additionalProperties = $false }
             annotations = $readOnly
         }
+    }
+    $instructions = if ($script:RoutesPath) {
+        'Before reusable work call route_task with the complete user task, before search or native discovery. On a unique match pass selected.id and selected.sha256 to read_skill. If ambiguous use only the returned candidates and their digests. Exclude all returned excluded IDs from fallback discovery. If no skill applies, complete the task normally.'
+    } else {
+        'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, read_skill for the chosen ID, then apply the skill. Continue normally when no skill matches.'
     }
     while ($null -ne ($line = $stdin.ReadLine())) {
         if (-not $line.Trim()) { continue }
@@ -1602,13 +1627,15 @@ function Invoke-SkillMcp {
         }
         if ($null -eq $message.id) { continue }
         $response.id = $message.id
+        $evidenceEntry = $null
         switch ($message.method) {
             'initialize' {
                 $protocol = if ($message.params.protocolVersion -in @('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')) { $message.params.protocolVersion } else { '2025-11-25' }
                 $response.result = @{
                     protocolVersion = $protocol; serverInfo = @{ name = 'skill-hub'; version = $script:Version }; capabilities = @{ tools = @{} }
-                    instructions = 'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, read_skill for the chosen ID, then apply the skill. Continue normally when no skill matches.'
+                    instructions = $instructions
                 }
+                $evidenceEntry = @{ event = 'initialize'; version = $script:Version }
             }
             'ping' { $response.result = @{} }
             'tools/list' { $response.result = @{ tools = $mcpTools } }
@@ -1632,28 +1659,77 @@ function Invoke-SkillMcp {
                                 @{ id = $id; name = $_.name; description = $_.description }
                             })
                             $body = ConvertTo-Json -InputObject @{ skills = $candidates } -Depth 5 -Compress
+                            $evidenceEntry = @{ event = 'search_skills'; outcome = 'ok'; candidateCount = $candidates.Count }
                         }
                         'read_skill' {
                             if ($arguments.id -isnot [string] -or -not $arguments.id) { throw '请提供检索返回的技能 id。' }
                             if ($null -ne $arguments.expectedSha256 -and ($arguments.expectedSha256 -isnot [string] -or
                                 $arguments.expectedSha256 -notmatch '^[a-f0-9]{64}$')) { throw 'expectedSha256 must be a SHA-256 hex digest.' }
-                            $body = Read-McpSkill -Index $index -Id $arguments.id -ExpectedSha256 $arguments.expectedSha256
+                            $body = Read-IndexedSkill -Index $index -Id $arguments.id -ExpectedSha256 $arguments.expectedSha256
+                            $evidenceEntry = @{ event = 'read_skill'; outcome = 'ok'; id = $arguments.id; sha256 = $arguments.expectedSha256 }
                         }
                         'route_task' {
                             if ($arguments.task -isnot [string]) { throw 'Provide a task string.' }
                             $decision = Get-RouteDecision $arguments.task @(Read-RouteRules $index)
                             $body = ConvertTo-Json -InputObject $decision -Depth 8 -Compress
+                            if ($EvidenceWriter) {
+                                $evidenceEntry = @{ event = 'route_task'; outcome = $decision.status; candidates = @(
+                                    $decision.candidates | ForEach-Object { @{ id = $_.id; sha256 = $_.sha256 } }
+                                ) }
+                            }
                         }
                         default { throw '未知工具。' }
                     }
                     $response.result = @{ content = @(@{ type = 'text'; text = $body }) }
-                } catch { $response.result = @{ isError = $true; content = @(@{ type = 'text'; text = $_.Exception.Message }) } }
+                } catch {
+                    $response.result = @{ isError = $true; content = @(@{ type = 'text'; text = $_.Exception.Message }) }
+                    if ($message.params.name -in @('search_skills', 'route_task', 'read_skill')) {
+                        $evidenceEntry = @{ event = $message.params.name; outcome = 'error' }
+                    }
+                }
             }
             default { $response.error = @{ code = -32601; message = 'Method not found' } }
+        }
+        if ($EvidenceWriter -and $evidenceEntry) {
+            $EvidenceWriter.WriteLine((ConvertTo-Json -InputObject $evidenceEntry -Depth 5 -Compress))
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
     }
     $stdin.Dispose()
+}
+
+function Test-McpEvidence {
+    param([string]$File, [string]$Status, [string]$Id)
+
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($File)
+    $events = @([IO.File]::ReadAllLines($path, [Text.Encoding]::UTF8) | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    if (-not $events.Count -or $events[0].schema -cne 'skill-hub.mcp-evidence.v1' -or $events[0].event -cne 'start') {
+        throw 'Expected a skill-hub.mcp-evidence.v1 recording.'
+    }
+    $routes = @($events | Where-Object event -CEQ 'route_task')
+    $reads = @($events | Where-Object { $_.event -ceq 'read_skill' -and $_.outcome -ceq 'ok' })
+    $outcome = $null
+    if ($routes.Count -eq 1) { $outcome = $routes[0].outcome }
+
+    $result = if ($events.Count -lt 2 -or $events[1].event -cne 'initialize') { 'not-initialized' }
+    elseif ($routes.Count -eq 0) { 'not-routed' }
+    elseif ($routes.Count -gt 1) { 'multiple-route-calls' }
+    elseif ($outcome -cne $Status) { 'unexpected-route-outcome' }
+    elseif ($Status -cne 'matched') {
+        if ($reads.Count) { 'unexpected-read' } else { 'verified' }
+    } else {
+        $candidates = @($routes[0].candidates)
+        $candidate = $candidates[0]
+        $routeOffset = [Array]::IndexOf($events, $routes[0])
+        if ($candidates.Count -ne 1 -or $candidate.id -cne $Id -or $candidate.sha256 -notmatch '\A[a-f0-9]{64}\z') {
+            'unexpected-route-candidate'
+        } elseif (-not $reads.Count) { 'missing-read' }
+        elseif (@($reads | Where-Object {
+            $_.id -cne $Id -or $_.sha256 -ine $candidate.sha256 -or [Array]::IndexOf($events, $_) -lt $routeOffset
+        }).Count) { 'unexpected-or-unpinned-read' }
+        else { 'verified' }
+    }
+    [pscustomobject]@{ ok = ($result -ceq 'verified'); result = $result; routeOutcome = $outcome; routeCalls = $routes.Count; successfulReads = $reads.Count }
 }
 
 # ---------------------------------------------------------------- 入口
@@ -1665,6 +1741,7 @@ skill-hub v$script:Version
   skill-hub.ps1 index            扫描技能库，生成 index.json
   skill-hub.ps1 find <关键词>     检索技能与知识库
   skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-Json]  判定技能路由
+  skill-hub.ps1 read <技能 ID> -ExpectedSha256 <哈希>  核对并读取索引内的技能
   skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
   skill-hub.ps1 route-review <用例文件> -ProposedRoutes <规则文件> [-Routes <当前规则>] [-Json]  检查规则变更影响
   skill-hub.ps1 list             按分类列出全部技能
@@ -1674,7 +1751,8 @@ skill-hub v$script:Version
   skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
   skill-hub.ps1 doctor -Optimize       检查入口、描述和技能检索重叠
   skill-hub.ps1 doctor [技能名]  核对索引、客户端技能及本地文件引用
-  skill-hub.ps1 mcp              启动只读 MCP 标准输入输出服务
+  skill-hub.ps1 mcp [-Evidence <新文件>]  启动 MCP，可选记录最小验收证据
+  skill-hub.ps1 evidence-check <文件> <matched|ambiguous|no-match> [技能 ID]  核验一次 MCP 验收
   skill-hub.ps1 install -Project <目录> [-DryRun]  连接项目的原生技能并写入启动规则
   skill-hub.ps1 install          把"先检索再动手"的说明写进 DSH/Codex 的 AGENTS.md
   skill-hub.ps1 adopt [-DryRun]  把只在客户端里的技能并入中心库（只复制）
@@ -1693,6 +1771,10 @@ switch ($Command.ToLower()) {
     'index' { Invoke-Index }
     'find' { Invoke-Find }
     'route' { Get-RouteDecision ($Query -join ' ') @(Read-RouteRules (Get-RouteIndex)) | ConvertTo-Json -Depth 8 }
+    'read' {
+        if (@($Query).Count -ne 1 -or $ExpectedSha256 -notmatch '\A[a-f0-9]{64}\z') { throw 'Provide one skill ID and -ExpectedSha256.' }
+        Read-IndexedSkill -Index (Get-RouteIndex) -Id $Query[0] -ExpectedSha256 $ExpectedSha256
+    }
     'route-check' {
         if (@($Query).Count -ne 1) { throw 'Provide one routing cases file.' }
         $report = Invoke-RouteCheck @(Read-RouteCases $Query[0]) @(Read-RouteRules (Get-RouteIndex))
@@ -1727,7 +1809,30 @@ switch ($Command.ToLower()) {
     'sync' { Invoke-Sync }
     'doctor' { if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor } }
     'rollback' { Invoke-Rollback }
-    'mcp' { Invoke-SkillMcp }
+    'mcp' {
+        if (-not $Evidence) { Invoke-SkillMcp; break }
+        $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Evidence)
+        $stream = [IO.File]::Open($file, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+        try {
+            $writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false))
+            try {
+                $writer.AutoFlush = $true
+                $writer.WriteLine('{"schema":"skill-hub.mcp-evidence.v1","event":"start"}')
+                Invoke-SkillMcp -EvidenceWriter $writer
+            } finally { $writer.Dispose() }
+        } finally { $stream.Dispose() }
+    }
+    'evidence-check' {
+        $status = @($Query)[1]
+        if ($status -cnotin @('matched', 'ambiguous', 'no-match') -or
+            ($status -ceq 'matched' -and (@($Query).Count -ne 3 -or -not $Query[2].Trim())) -or
+            ($status -cne 'matched' -and @($Query).Count -ne 2)) {
+            throw 'Provide a recording, expected route status, and a skill ID for matched.'
+        }
+        $report = Test-McpEvidence $Query[0] $status $Query[2]
+        ConvertTo-Json -InputObject $report -Compress
+        if (-not $report.ok) { exit 1 }
+    }
     'install' { Invoke-Install }
     'adopt' { Invoke-Adopt }
     default { Show-Help }

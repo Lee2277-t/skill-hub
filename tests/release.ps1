@@ -73,9 +73,13 @@ try {
     $ruleHash = (Get-FileHash -LiteralPath $override).Hash
     Run-Hub @('install') | Out-Null
     Assert-Test 'Installing twice does not change the effective instructions' ((Get-FileHash -LiteralPath $override).Hash -eq $ruleHash)
-    $command = ($dshRule -split '\r?\n' | Where-Object { $_ -like 'powershell.exe*' }).Replace('具体关键词', '会议纪要')
-    $output = & ([scriptblock]::Create($command))
-    Assert-Test 'Generated command resolves a skill without relying on working directory' ($LASTEXITCODE -eq 0 -and ((& ([scriptblock]::Create($command + ' -Json'))) | ConvertFrom-Json).skills[0].name -eq 'meeting-actions')
+    $commands = @($dshRule -split '\r?\n' | Where-Object { $_ -like 'powershell.exe*' })
+    $decision = & ([scriptblock]::Create($commands[0].Replace('完整任务', '请把会后待办发给负责人。'))) | ConvertFrom-Json
+    $readCommand = $commands[1].Replace('技能 ID', $decision.selected.id).Replace('SHA-256', $decision.selected.sha256)
+    $guideBody = & ([scriptblock]::Create($readCommand))
+    Assert-Test 'Generated terminal commands route and read pinned skill content from a different working directory' (
+        $commands.Count -eq 2 -and $commands[0] -match ' route ' -and $commands[1] -match ' read ' -and
+        $LASTEXITCODE -eq 0 -and $decision.selected.id -ceq '协作\meeting-actions' -and ($guideBody -join "`n").Contains('[DEMO-MEETING]'))
     $ambiguous = Run-Hub @('find', '发布检查', '-Json') | ConvertFrom-Json
     $chosen = Run-Hub @('find', '发布检查 回滚清单 技术变更', '-Json') | ConvertFrom-Json
     $none = Run-Hub @('find', '海水盐分 [?', '-Json') | ConvertFrom-Json
@@ -269,6 +273,10 @@ try {
     $cliRoute = Run-Hub @('route', $task, '-Json') | ConvertFrom-Json
     $oldRelease = Run-Hub @('route', '今晚做技术发布，写一下验证和回滚方案。', '-Json') | ConvertFrom-Json
     [IO.File]::AppendAllText((Join-Path $work 'examples/skills/发布/release-checklist/SKILL.md'), 'modified after routing')
+    $staleRead = Run-Hub -Arguments @('read', $oldRelease.selected.id, '-ExpectedSha256', $oldRelease.selected.sha256) -ExitCode 1
+    $noPin = Run-Hub -Arguments @('read', $cliRoute.selected.id) -ExitCode 1
+    Assert-Test 'Terminal reads require a digest and reject edited skill content' (
+        $staleRead -match 'changed after indexing' -and $staleRead -notmatch 'modified after routing' -and $noPin -match 'ExpectedSha256')
     $requests = @(
         @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
         @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
@@ -279,11 +287,13 @@ try {
         @{ jsonrpc = '2.0'; id = 6; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = $task } } }
         @{ jsonrpc = '2.0'; id = 7; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $cliRoute.selected.id; expectedSha256 = $cliRoute.selected.sha256 } } }
         @{ jsonrpc = '2.0'; id = 8; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $oldRelease.selected.id; expectedSha256 = $oldRelease.selected.sha256 } } }
+        @{ jsonrpc = '2.0'; id = 9; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '为实验团队编写植物拉丁学名排版规则。' } } }
     ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
     $utf8 = New-Object Text.UTF8Encoding($false)
     $start = New-Object Diagnostics.ProcessStartInfo
     $start.FileName = $engine
-    $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $tool + '" mcp'
+    $evidencePath = Join-Path $work '证据.jsonl'
+    $start.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $tool + '" mcp -Evidence "' + $evidencePath + '"'
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.RedirectStandardInput = $true
@@ -313,7 +323,7 @@ try {
     } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
-    $mcpHandshakeOk = $answers.Count -eq 9 -and
+    $mcpHandshakeOk = $answers.Count -eq 10 -and
         $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
         ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill,route_task' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
     if (-not $mcpHandshakeOk) {
@@ -321,6 +331,10 @@ try {
         throw "Unexpected MCP handshake for PowerShell $($PSVersionTable.PSVersion). Response IDs: $($answers.id -join ','). Handshake: $handshake"
     }
     Assert-Test 'MCP stdio supports UTF-8 discovery and exposes read-only tools' $mcpHandshakeOk
+    Assert-Test 'Configured MCP tells the client to route the full task and read the returned digest first' (
+        $answers[0].result.instructions -match 'call route_task with the complete user task' -and
+        $answers[0].result.instructions -match 'before search or native discovery' -and
+        $answers[0].result.instructions -match 'selected\.sha256')
     Assert-Test 'MCP searches and reads selected skills from the configured index, with an empty no-match' ($match.skills[0].name -eq 'meeting-actions' -and
         $answers[3].result.content[0].text.Contains('[DEMO-MEETING]') -and $noMatch.skills.Count -eq 0)
     Assert-Test 'MCP rejects a file request that is not an indexed skill ID' ($answers[5].result.isError -eq $true)
@@ -332,6 +346,32 @@ try {
     Assert-Test 'Pinned MCP read blocks skill content edited since the routing decision' (
         $answers[8].result.isError -and $answers[8].result.content[0].text -match 'changed after indexing' -and
         $answers[8].result.content[0].text -notmatch 'modified after routing')
+    $evidenceLines = @(Get-Content -LiteralPath $evidencePath -Encoding utf8)
+    $evidence = @($evidenceLines | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+    Assert-Test 'Evidence distinguishes tool startup, fallback search, unpinned and pinned reads, and failed reads' (
+        ($evidence.event -join ',') -ceq 'start,initialize,search_skills,read_skill,search_skills,read_skill,route_task,read_skill,read_skill,route_task' -and
+        $evidence[0].schema -ceq 'skill-hub.mcp-evidence.v1' -and $evidence[2].candidateCount -eq 1 -and $null -eq $evidence[3].sha256 -and
+        $evidence[6].outcome -ceq 'matched' -and $evidence[6].candidates[0].id -ceq $evidence[7].id -and
+        $evidence[6].candidates[0].sha256 -ceq $evidence[7].sha256 -and $evidence[8].outcome -ceq 'error' -and $null -eq $evidence[8].id)
+    $beforeEvidence = (Get-FileHash -LiteralPath $evidencePath).Hash
+    $publicFields = [IO.File]::ReadAllText($evidencePath)
+    Run-Hub -Arguments @('mcp', '-Evidence', $evidencePath) -ExitCode 1 | Out-Null
+    Assert-Test 'Evidence omits prompts, content, and failed inputs, and a later server cannot overwrite it' (
+        $beforeEvidence -ceq (Get-FileHash -LiteralPath $evidencePath).Hash -and
+        $publicFields -notmatch 'DEMO-MEETING|会后待办|会议纪要|unrelated|modified after routing')
+    $checkFile = Join-Path $work '一轮证据.jsonl'
+    Write-Text $checkFile ($evidenceLines[0, 1, 6, 7] -join "`n")
+    $verified = Run-Hub @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 9] -join "`n")
+    $noSkillVerified = Run-Hub @('evidence-check', $checkFile, 'no-match') | ConvertFrom-Json
+    Assert-Test 'Evidence gate verifies a matching pinned read and a no-match with no read' (
+        $verified.ok -and $verified.successfulReads -eq 1 -and $noSkillVerified.ok -and $noSkillVerified.successfulReads -eq 0)
+    Write-Text $checkFile ($evidenceLines[0, 1] -join "`n")
+    $onlyHandshake = Run-Hub -Arguments @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) -ExitCode 1 | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 3, 6, 7] -join "`n")
+    $earlyRead = Run-Hub -Arguments @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Evidence gate rejects client handshake without routing and an early unpinned read' (
+        $onlyHandshake.result -ceq 'not-routed' -and $earlyRead.result -ceq 'unexpected-or-unpinned-read')
     Write-Host "Passed $checks release checks."
 } finally {
     if (Test-Path -LiteralPath $work -PathType Container) {

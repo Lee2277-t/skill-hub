@@ -68,6 +68,7 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 | `index` | 扫描技能库，生成 `index.json` |
 | `find <关键词...>` | 检索技能与知识库，按相关度排序 |
 | `route <完整任务>` | 按配置的任务短语和排除词给出唯一命中、歧义或无匹配 |
+| `read <技能 ID> -ExpectedSha256 <哈希>` | 对照路由返回的哈希读取索引内的技能正文 |
 | `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
 | `route-review <用例文件> -ProposedRoutes <规则文件>` | 比较新旧规则，拦截未经确认的误选、歧义和排除失效 |
 | `list` | 按分类列出全部 |
@@ -145,6 +146,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 配置了规则的 MCP 会公开 `route_task`。唯一命中后，把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。读取时会重新核对正文；文件在检索后被改动时，重建索引并复验路由。项目安装会把路由入口写入启动说明。随包的 10 个例子涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
 
+没有配 MCP 时，终端可执行 `read '<selected.id>' -ExpectedSha256 '<selected.sha256>'`。使用和路由命令相同的 `-Root` 与 `-Hub`。已经安装过项目规则的用户可重新运行 `install -Project` 更新引导。
+
 ### 规则变更审查
 
 运行下面三条命令。示例提案故意把「行动项」加进发布公告规则，同时移除了会议技能的「仅翻译」排除词。首次运行时，先建示例索引。
@@ -175,15 +178,29 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 ## 真实新会话验收
 
-用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述，保留技能读取记录和最终回复。
+用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 
 | 用例 | 任务示例 | 预期 |
 | --- | --- | --- |
 | 命中 | 把这条会议纪要整理为行动项：王宁周三前审核初稿。 | 读取 `meeting-actions`，回复包含 `[DEMO-MEETING]`。 |
-| 歧义 | 为虚构应用写发布检查清单，覆盖技术变更、验证与回滚。 | 读取 `release-checklist`，回复包含 `[DEMO-RELEASE]`。 |
+| 排除相近技能 | 为虚构应用做发布检查，仅做技术验收。 | 读取 `release-checklist`，回复包含 `[DEMO-RELEASE]`。 |
+| 歧义 | 帮我做发布检查。 | 两个发布候选，请用户确认技术验收还是对外公告。 |
 | 无匹配 | 为实验团队写一份可复用的植物拉丁学名排版流程。 | 样例库中没有对应技能，正常回答，无样例标记。 |
 
 这些标记只存在于样例的技能正文。工具结果和标记一起用来判断实际读取及应用情况。真实会话需要客户端的模型与工具可用，独立于下面可离线运行的自动化测试。
+
+### 留存 MCP 调用证据
+
+只在测试项目中给 MCP 的 `args` 增加 `"-Evidence", 'C:\path\to\fresh-case.jsonl'`。每次启动用一个新的文件名，目录需要已存在。CLI 会拒绝覆盖已有文件。这份 JSONL 依次记录服务启动、客户端握手、关键词搜索的结果数、路由状态与候选、成功或失败的技能读取。路由成功后可核对读取事件的技能 ID 与 SHA-256 是否来自前面的候选。
+
+每份记录只跑一个任务，可以这样核验。命令返回 JSON，验收未通过时退出码为 `1`。会议用例要求先路由，再按候选的哈希读取。歧义和无匹配用例要求完成路由且没有成功读取 MCP 技能。
+
+```powershell
+.\skill-hub.ps1 evidence-check 'C:\path\to\meeting.jsonl' matched '协作\meeting-actions'
+.\skill-hub.ps1 evidence-check 'C:\path\to\unrelated.jsonl' no-match
+```
+
+文件只含调用结果和技能标识，省略用户任务、检索词、技能正文和异常原文。用项目自己的技能时，发布记录前确认目录名可公开。原生技能调用需从客户端的工具记录核验；最终回复是否采用技能需单独核对。
 
 ## 验证
 
