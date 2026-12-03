@@ -34,6 +34,7 @@ param(
     [string]$Journal = '',
     [string]$Project = '',
     [string]$Routes = '',
+    [string]$ProposedRoutes = '',
     [switch]$Prune,
     [switch]$All,
     [switch]$Force
@@ -50,7 +51,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.1.0'
+$script:Version = '1.2.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -437,9 +438,10 @@ function Invoke-Find {
 }
 
 function Read-RouteRules {
-    param($Index)
-    if (-not $script:RoutesPath) { throw 'Configure routes or provide -Routes.' }
-    $policy = [IO.File]::ReadAllText($script:RoutesPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    param($Index, [string]$Path = $script:RoutesPath)
+    if (-not $Path) { throw 'Configure routes or provide -Routes.' }
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
+    $policy = [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($policy.schema -cne 'skill-hub.routes.v1' -or $policy.rules -isnot [array] -or -not $policy.rules.Count) {
         throw 'Expected a skill-hub.routes.v1 document with a nonempty rules array.'
     }
@@ -491,7 +493,7 @@ function Get-RouteDecision {
         }
     }
     $status = switch ($eligible.Count) { 0 { 'no-match' }; 1 { 'matched' }; default { 'ambiguous' } }
-    $selected = if ($status -eq 'matched') { $eligible[0] }
+    $selected = if ($status -eq 'matched') { $eligible[0] } else { $null }
     return [pscustomobject]@{
         status = $status
         selected = $selected
@@ -509,30 +511,110 @@ function Get-RouteIndex {
     return $idx
 }
 
-function Invoke-RouteCheck {
-    param([string]$File, [object[]]$Rules)
+function Read-RouteCases {
+    param([string]$File)
     if (-not $File) { throw 'Provide a routing cases file.' }
     $set = [IO.File]::ReadAllText($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($File), [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($set.schema -cne 'skill-hub.routing-cases.v1' -or $set.cases -isnot [array] -or -not $set.cases.Count) {
         throw 'Expected a skill-hub.routing-cases.v1 document with a nonempty cases array.'
     }
     $seen = @{}
-    $results = @(foreach ($case in $set.cases) {
+    foreach ($case in $set.cases) {
         if ($case.name -isnot [string] -or -not $case.name.Trim() -or $seen.ContainsKey($case.name) -or $case.task -isnot [string] -or
             $case.status -cnotin @('matched', 'ambiguous', 'no-match') -or $case.ids -isnot [array]) { throw 'Invalid or duplicate routing case.' }
         $seen[$case.name] = $true
-        $result = Get-RouteDecision $case.task $Rules
-        $expected = @($case.ids | ForEach-Object {
+        $case.ids = @($case.ids | ForEach-Object {
             if ($_ -isnot [string] -or -not $_.Trim()) { throw 'Case ids must be nonempty strings.' }
             $_.Replace('/', '\')
         })
+        $case
+    }
+}
+
+function Invoke-RouteCheck {
+    param([object[]]$Cases, [object[]]$Rules)
+    $results = @(foreach ($case in $Cases) {
+        $result = Get-RouteDecision $case.task $Rules
         $actual = @($result.candidates | ForEach-Object { $_.id })
-        $same = @(Compare-Object -CaseSensitive -ReferenceObject $expected -DifferenceObject $actual).Count -eq 0
+        $same = @(Compare-Object -CaseSensitive -ReferenceObject $case.ids -DifferenceObject $actual).Count -eq 0
         [pscustomobject]@{ name = $case.name; ok = ($same -and $result.status -ceq $case.status)
-            expectedStatus = $case.status; expectedIds = $expected; decision = $result }
+            expectedStatus = $case.status; expectedIds = $case.ids; decision = $result }
     })
     $failed = @($results | Where-Object { -not $_.ok }).Count
     return [pscustomobject]@{ ok = $failed -eq 0; passed = $results.Count - $failed; failed = $failed; cases = $results }
+}
+
+function Invoke-RouteReview {
+    param([object[]]$Cases, [object[]]$Current, [object[]]$Proposed)
+
+    $checked = Invoke-RouteCheck $Cases $Proposed
+    $reviewed = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
+    for ($i = 0; $i -lt $Cases.Count; $i++) {
+        if ($checked.cases[$i].ok) {
+            $key = $Cases[$i].task.Trim().Normalize([Text.NormalizationForm]::FormKC)
+            $reviewed[$key] = $Cases[$i].name
+        }
+    }
+
+    $probes = [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($rule in ($Current + $Proposed)) {
+        foreach ($phrase in $rule.any) {
+            $trigger = $phrase.Trim().Normalize([Text.NormalizationForm]::FormKC)
+            if ($trigger.Length -le 4096) { [void]$probes.Add($trigger) }
+            foreach ($veto in $rule.exclude) {
+                $probe = "$trigger $($veto.Trim().Normalize([Text.NormalizationForm]::FormKC))"
+                if ($probe.Length -le 4096) { [void]$probes.Add($probe) }
+            }
+        }
+    }
+
+    $currentById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
+    foreach ($rule in $Current) { $currentById.Add($rule.id, $rule) }
+    $changedTriggers = @(foreach ($rule in $Proposed) {
+        $previous = $null
+        if (-not $currentById.TryGetValue($rule.id, [ref]$previous)) {
+            $rule.any
+            continue
+        }
+        [void]$currentById.Remove($rule.id)
+        $oldTerms = ConvertTo-Json -InputObject @($previous.any, $previous.exclude) -Compress
+        $newTerms = ConvertTo-Json -InputObject @($rule.any, $rule.exclude) -Compress
+        if (-not [string]::Equals($oldTerms, $newTerms, [StringComparison]::Ordinal)) {
+            $previous.any
+            $rule.any
+        }
+    }
+    foreach ($rule in $currentById.Values) { $rule.any })
+
+    $changes = @(foreach ($probe in $probes) {
+        # An unchanged rule or an unmatched trigger cannot change the candidate set.
+        if (-not (Find-RoutePhrases $probe $changedTriggers)) { continue }
+        $before = Get-RouteDecision $probe $Current
+        $after = Get-RouteDecision $probe $Proposed
+        $beforeIds = @($before.candidates | ForEach-Object { $_.id })
+        $afterIds = @($after.candidates | ForEach-Object { $_.id })
+        $added = @($afterIds | Where-Object { $_ -cnotin $beforeIds })
+        $removed = @($beforeIds | Where-Object { $_ -cnotin $afterIds })
+        if (-not ($added.Count -or $removed.Count)) { continue }
+        $reasons = @(
+            if ($before.status -eq 'matched') { 'previous-match-changed' }
+            if ($after.status -eq 'ambiguous' -and $added.Count) { 'new-ambiguity' }
+            if ($before.excluded | Where-Object { $_.id -cin $added }) { 'exclusion-lost' }
+            if ($before.status -eq 'no-match' -and $before.excluded.Count -and $added.Count) { 'previous-abstention-changed' }
+        )
+        $approval = if ($reviewed.ContainsKey($probe)) { $reviewed[$probe] } else { $null }
+        [pscustomobject]@{
+            probe = $probe; before = $before; after = $after; added = $added; removed = $removed
+            reasons = $reasons; reviewedBy = $approval; blocked = ($reasons.Count -gt 0 -and -not $approval)
+        }
+    })
+    $blocked = @($changes | Where-Object blocked).Count
+    return [pscustomobject]@{
+        schema = 'skill-hub.route-review.v1'; ok = ($checked.ok -and $blocked -eq 0)
+        casesPassed = $checked.passed; casesFailed = $checked.failed
+        caseFailures = @($checked.cases | Where-Object { -not $_.ok })
+        probesChecked = $probes.Count; blocked = $blocked; changes = $changes
+    }
 }
 
 # ---------------------------------------------------------------- list
@@ -1584,6 +1666,7 @@ skill-hub v$script:Version
   skill-hub.ps1 find <关键词>     检索技能与知识库
   skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-Json]  判定技能路由
   skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
+  skill-hub.ps1 route-review <用例文件> -ProposedRoutes <规则文件> [-Routes <当前规则>] [-Json]  检查规则变更影响
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
@@ -1600,7 +1683,7 @@ skill-hub v$script:Version
   -Root <路径>      技能库根目录（默认 ~/.skills）
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
-  -Json             find/index/route-check/doctor/rollback 输出 JSON
+  -Json             find/index/route-check/route-review/doctor/rollback 输出 JSON
   -Check            doctor 发现故障时返回退出码 1
   -DryRun           只演练
 "@ -ForegroundColor Gray
@@ -1612,13 +1695,30 @@ switch ($Command.ToLower()) {
     'route' { Get-RouteDecision ($Query -join ' ') @(Read-RouteRules (Get-RouteIndex)) | ConvertTo-Json -Depth 8 }
     'route-check' {
         if (@($Query).Count -ne 1) { throw 'Provide one routing cases file.' }
-        $report = Invoke-RouteCheck $Query[0] @(Read-RouteRules (Get-RouteIndex))
+        $report = Invoke-RouteCheck @(Read-RouteCases $Query[0]) @(Read-RouteRules (Get-RouteIndex))
         if ($Json) { ConvertTo-Json -InputObject $report -Depth 9 }
         else {
             Write-Host "$($report.passed) passed, $($report.failed) failed"
             $report.cases | Where-Object { -not $_.ok } | ForEach-Object {
                 $ids = $_.decision.candidates.id -join ', '
                 Write-Bad "$($_.name) expected $($_.expectedStatus) [$($_.expectedIds -join ', ')], got $($_.decision.status) [$ids]"
+            }
+        }
+        if (-not $report.ok) { exit 1 }
+    }
+    'route-review' {
+        if (@($Query).Count -ne 1 -or -not $ProposedRoutes) { throw 'Provide one routing cases file and -ProposedRoutes.' }
+        $routeIndex = Get-RouteIndex
+        $report = Invoke-RouteReview @(Read-RouteCases $Query[0]) @(Read-RouteRules $routeIndex) @(Read-RouteRules $routeIndex $ProposedRoutes)
+        if ($Json) { ConvertTo-Json -InputObject $report -Depth 9 }
+        else {
+            Write-Host "$($report.casesPassed) cases passed, $($report.casesFailed) failed; $($report.probesChecked) probes, $($report.blocked) blocked"
+            foreach ($failure in $report.caseFailures) { Write-Bad "Case failed: $($failure.name)" }
+            foreach ($change in $report.changes) {
+                $line = "'$($change.probe)' [$($change.before.candidates.id -join ', ')] -> [$($change.after.candidates.id -join ', ')]"
+                if ($change.blocked) { Write-Bad "$line ($($change.reasons -join ', '))" }
+                elseif ($change.reviewedBy) { Write-Ok "$line [reviewed: $($change.reviewedBy)]" }
+                else { Write-Dim $line }
             }
         }
         if (-not $report.ok) { exit 1 }

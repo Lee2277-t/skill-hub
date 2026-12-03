@@ -4,6 +4,8 @@
 
 Windows 上的本地技能库维护工具。它为 **Codex 和 DSH NEXT** 生成启动规则，让 Agent 收到任务后按需检索技能。`doctor` 检查索引、技能入口和引用，也能预览、修复和撤销常见故障。
 
+合并技能规则前，可以离线比较新旧规则。[`route-review`](#规则变更审查) 从规则生成复现短语，找出手写用例遗漏的技能冲突和排除词失效。
+
 **环境**　Windows、Windows PowerShell 5.1 或 PowerShell 7。核心 CLI 和示例可离线运行。
 
 ## 五分钟试用
@@ -67,6 +69,7 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 | `find <关键词...>` | 检索技能与知识库，按相关度排序 |
 | `route <完整任务>` | 按配置的任务短语和排除词给出唯一命中、歧义或无匹配 |
 | `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
+| `route-review <用例文件> -ProposedRoutes <规则文件>` | 比较新旧规则，拦截未经确认的误选、歧义和排除失效 |
 | `list` | 按分类列出全部 |
 | `install` | 把说明写进 `AGENTS.md`（带标记，可重复运行） |
 | `sync` | 装一个 `skill-hub` 路由器技能到各客户端 |
@@ -141,6 +144,24 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文及全角英文。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
 
 配置了规则的 MCP 会公开 `route_task`。唯一命中后，把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。读取时会重新核对正文；文件在检索后被改动时，重建索引并复验路由。项目安装会把路由入口写入启动说明。随包的 10 个例子涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
+
+### 规则变更审查
+
+运行下面三条命令。示例提案故意把「行动项」加进发布公告规则，同时移除了会议技能的「仅翻译」排除词。首次运行时，先建示例索引。
+
+```powershell
+.\skill-hub.ps1 index -Root examples/skills -Hub .demo/index
+.\skill-hub.ps1 route-check examples/routing-cases.demo.json -Routes examples/routes.proposed.demo.json -Root examples/skills -Hub .demo/index
+.\skill-hub.ps1 route-review examples/routing-cases.demo.json -Routes examples/routes.demo.json -ProposedRoutes examples/routes.proposed.demo.json -Root examples/skills -Hub .demo/index
+```
+
+普通回归仍通过 10 个用例。变更审查生成 55 条探测输入，其中 6 条拦截合并。例如「会议行动项」从唯一命中变成两个技能都匹配，「会后待办 仅翻译」从无匹配变成选中会议技能。
+
+- 当前规则使用 `-Routes` 或项目配置中的 `routes`。提案用 `-ProposedRoutes` 指定。两份规则共用当前索引，审查不会写入索引、配置或技能文件。
+- 探测输入取自两份规则的触发短语，并把每条规则的触发短语与它的排除短语逐一拼接。普通新增的唯一命中允许通过。原来的唯一命中变了、歧义加入了新技能，或者明确排除被绕过时，默认拦截。对有意改变的结果，在用例里加入该探测短语和期望的状态、候选 ID。通过的用例只确认对应输入。
+- `-Json` 输出每个变化的复现短语、新旧状态、技能 ID、匹配及排除原因。用例失败或存在未经确认的拦截项时，退出码为 `1`。CI 可以直接保留这份报告。
+
+这里测的是项目显式路由规则。模型根据正文或客户端的原生技能发现机制做出的选择，用下方的真实新会话验收。
 
 ## 已知限制
 

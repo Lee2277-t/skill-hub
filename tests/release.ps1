@@ -219,6 +219,52 @@ try {
     Write-Text $wrongPath (ConvertTo-Json -InputObject $wrongCases -Depth 8)
     $failed = Run-Hub -Arguments @('route-check', $wrongPath, '-Json') -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Route regression returns a failing exit code and identifies the changed decision' ($failed.failed -eq 1 -and -not $failed.cases[0].ok)
+    $currentPath = Join-Path $work 'examples/routes.demo.json'
+    $proposalPath = Join-Path $work 'examples/routes.proposed.demo.json'
+    $reviewInputs = @($currentPath, $proposalPath, $routingCases, $indexPath)
+    $beforeReview = foreach ($inputPath in $reviewInputs) { (Get-FileHash -LiteralPath $inputPath).Hash }
+    $proposalCheck = Run-Hub @('route-check', $routingCases, '-Routes', $proposalPath, '-Json') | ConvertFrom-Json
+    $review = Run-Hub -Arguments @('route-review', $routingCases, '-ProposedRoutes', $proposalPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $collision = $review.changes | Where-Object probe -ceq '会议行动项'
+    $lostVeto = $review.changes | Where-Object probe -ceq '会后待办 仅翻译'
+    Assert-Test 'Review catches an untested cross-skill collision and a dropped veto while all declared cases pass' (
+        $proposalCheck.passed -eq 10 -and $review.casesPassed -eq 10 -and
+        $collision.blocked -and $collision.before.status -eq 'matched' -and $collision.after.status -eq 'ambiguous' -and
+        $null -eq $collision.after.selected -and $null -eq $collision.reviewedBy -and
+        $collision.added -contains '发布\release-announcement' -and $collision.reasons -contains 'new-ambiguity' -and
+        $lostVeto.blocked -and $lostVeto.before.status -eq 'no-match' -and $lostVeto.reasons -contains 'exclusion-lost' -and
+        $lostVeto.before.excluded[0].excludedBy -contains '仅翻译')
+    $afterReview = foreach ($inputPath in $reviewInputs) { (Get-FileHash -LiteralPath $inputPath).Hash }
+    Assert-Test 'Review leaves both policies, the case file, and the index byte-identical' (
+        ($beforeReview -join ',') -ceq ($afterReview -join ','))
+    $extension = Get-Content -LiteralPath $currentPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    $extension.rules[2].any += '上线通知'
+    [array]::Reverse($extension.rules)
+    $extensionPath = Join-Path $work 'safe routing extension.json'
+    Write-Text $extensionPath (ConvertTo-Json -InputObject $extension -Depth 8)
+    $safeReview = Run-Hub @('route-review', $routingCases, '-ProposedRoutes', $extensionPath, '-Json') | ConvertFrom-Json
+    Assert-Test 'Review permits new unique coverage and ignores a reorder of existing candidates' (
+        $safeReview.ok -and $safeReview.changes.Count -eq 1 -and
+        $safeReview.changes[0].probe -eq '上线通知' -and $safeReview.changes[0].after.status -eq 'matched')
+    $extension.rules[2].any = @($extension.rules[2].any | Where-Object { $_ -cne 'meeting action items' })
+    Write-Text $extensionPath (ConvertTo-Json -InputObject $extension -Depth 8)
+    $removedTrigger = Run-Hub -Arguments @('route-review', $routingCases, '-ProposedRoutes', $extensionPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $lostMatch = $removedTrigger.changes | Where-Object probe -ceq 'meeting action items'
+    Assert-Test 'Review still checks phrases removed from the proposed rules' (
+        $removedTrigger.casesPassed -eq 10 -and $lostMatch.blocked -and $lostMatch.after.status -eq 'no-match')
+    $declared = Get-Content -LiteralPath $routingCases -Raw -Encoding UTF8 | ConvertFrom-Json
+    $declared.cases += @{ name = 'reviewed literal collision'; task = ' 会议行动项 '; status = 'ambiguous'; ids = @('协作/meeting-actions', '发布/release-announcement') }
+    $declaredPath = Join-Path $work 'reviewed routing changes.json'
+    Write-Text $declaredPath (ConvertTo-Json -InputObject $declared -Depth 8)
+    $reviewed = Run-Hub -Arguments @('route-review', $declaredPath, '-ProposedRoutes', $proposalPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $approved = $reviewed.changes | Where-Object probe -ceq '会议行动项'
+    Assert-Test 'A declared passing case reviews only that exact probe' (
+        $reviewed.casesPassed -eq 11 -and -not $approved.blocked -and $approved.reviewedBy -eq 'reviewed literal collision' -and
+        ($reviewed.changes | Where-Object probe -ceq '会后待办 仅翻译').blocked)
+    $failedReview = Run-Hub -Arguments @('route-review', $wrongPath, '-ProposedRoutes', $currentPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'An invalid expected decision blocks a review even when the policies are identical' (
+        $failedReview.casesFailed -eq 1 -and $failedReview.blocked -eq 0 -and
+        $failedReview.caseFailures[0].name -eq 'continuous Chinese')
     $task = '把这段讨论整理成会后待办，标上负责人和时间。'
     $cliRoute = Run-Hub @('route', $task, '-Json') | ConvertFrom-Json
     $oldRelease = Run-Hub @('route', '今晚做技术发布，写一下验证和回滚方案。', '-Json') | ConvertFrom-Json
