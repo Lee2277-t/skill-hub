@@ -333,6 +333,27 @@ try {
     Write-Text $wrongPath (ConvertTo-Json -InputObject $wrongCases -Depth 8)
     $failed = Run-Hub -Arguments @('route-check', $wrongPath, '-Json') -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Route regression returns a failing exit code and identifies the changed decision' ($failed.failed -eq 1 -and -not $failed.cases[0].ok)
+    $coverage = Run-Hub @('route-coverage', $routingCases, '-Json') | ConvertFrom-Json
+    $strictCoverage = Run-Hub -Arguments @('route-coverage', $routingCases, '-Check', '-Json') -ExitCode 1 | ConvertFrom-Json
+    $onMeeting = $coverage.skills | Where-Object id -ceq '协作\meeting-actions'
+    $onRelease = $coverage.skills | Where-Object id -ceq '发布\release-checklist'
+    Assert-Test 'Coverage distinguishes proven triggers, exclusions, ambiguity, and remaining gaps' (
+        $coverage.ok -and $coverage.casePassed -eq 10 -and $coverage.skillsWithGaps -eq 3 -and -not $strictCoverage.ok -and
+        $onMeeting.uniqueCases -contains 'continuous Chinese' -and $onMeeting.unverifiedTriggers -notcontains '会后待办' -and
+        $onMeeting.unverifiedExclusions -contains '仅翻译' -and $onMeeting.unverifiedExclusions -notcontains '只翻译' -and
+        $onRelease.ambiguousCases -contains 'shared phrase')
+    $badCoverage = Run-Hub -Arguments @('route-coverage', $wrongPath, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $focus = $badCoverage.skills | Where-Object id -ceq '协作\meeting-actions'
+    Assert-Test 'Failing cases never contribute to coverage of a newly broken trigger' (
+        -not $badCoverage.ok -and $badCoverage.caseFailed -eq 1 -and
+        $focus.uniqueCases -notcontains 'continuous Chinese' -and $focus.unverifiedTriggers -contains '会后待办')
+    $smallPolicy = Join-Path $work 'focused routes.json'
+    $smallCases = Join-Path $work 'focused cases.json'
+    Write-Text $smallPolicy '{"schema":"skill-hub.routes.v1","rules":[{"id":"协作/meeting-actions","any":["会后待办"],"exclude":["只翻译"]}]}'
+    Write-Text $smallCases '{"schema":"skill-hub.routing-cases.v1","cases":[{"name":"choose","task":"整理会后待办","status":"matched","ids":["协作/meeting-actions"]},{"name":"decline","task":"会后待办只翻译","status":"no-match","ids":[]}]}'
+    $fullCoverage = Run-Hub @('route-coverage', $smallCases, '-Routes', $smallPolicy, '-Check', '-Json') | ConvertFrom-Json
+    Assert-Test 'Strict coverage passes when successful cases exercise the unique route and every exclusion' (
+        $fullCoverage.ok -and $fullCoverage.skillsWithGaps -eq 0 -and $fullCoverage.skills[0].vetoCases[0].name -eq 'decline')
     $currentPath = Join-Path $work 'examples/routes.demo.json'
     $proposalPath = Join-Path $work 'examples/routes.proposed.demo.json'
     $reviewInputs = @($currentPath, $proposalPath, $routingCases, $indexPath)

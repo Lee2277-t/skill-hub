@@ -109,6 +109,7 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 | `route <完整任务> [-ReadMatch]` | 按任务匹配技能，可在唯一命中时校验并返回正文 |
 | `read <技能 ID> -ExpectedSha256 <哈希>` | 对照路由返回的哈希读取索引内的技能正文 |
 | `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
+| `route-coverage <用例文件>` | 复跑用例，找出尚无用例证明的触发词和排除词 |
 | `route-review <用例文件> -ProposedRoutes <规则文件>` | 比较新旧规则，拦截未经确认的误选、歧义和排除失效 |
 | `list` | 按分类列出全部 |
 | `install` | 把说明写进 `AGENTS.md`（带标记，可重复运行） |
@@ -204,6 +205,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 - `-Json` 输出每个变化的复现短语、新旧状态、技能 ID、匹配及排除原因。用例失败或存在未经确认的拦截项时，退出码为 `1`。CI 可以直接保留这份报告。
 
 这里测的是项目显式路由规则。模型根据正文或客户端的原生技能发现机制做出的选择，用下方的真实新会话验收。
+
+### 查看用例覆盖面
+
+```powershell
+.\skill-hub.ps1 route-coverage examples/routing-cases.demo.json -Routes examples/routes.demo.json -Root examples/skills -Hub .demo/index -Json
+```
+
+报告为每个技能列出通过的唯一命中、歧义和排除用例，也列出尚未被证明的触发词和排除词。比如普通回归通过全部 10 条时，仍没有用例验证会议技能的「仅翻译」排除词。通过用例才能贡献覆盖，歧义用例单独列出。可用 `-Check` 要求每个配置的触发词至少在一次唯一命中中出现，每个排除词至少有一次通过的排除用例，适合想把规则覆盖率一起纳入 CI 的项目。
 
 ## 已知限制
 

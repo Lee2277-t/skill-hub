@@ -57,7 +57,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.8.0'
+$script:Version = '1.9.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -573,6 +573,42 @@ function Invoke-RouteCheck {
     })
     $failed = @($results | Where-Object { -not $_.ok }).Count
     return [pscustomobject]@{ ok = $failed -eq 0; passed = $results.Count - $failed; failed = $failed; cases = $results }
+}
+
+function Get-RouteCoverage {
+    param([object[]]$Rules, $Checked)
+
+    $passing = @($Checked.cases | Where-Object ok)
+    $entries = @(foreach ($rule in $Rules) {
+        $unique = @($passing | Where-Object { $_.decision.selected.id -ceq $rule.id })
+        $ambiguous = @($passing | Where-Object {
+            $_.decision.status -ceq 'ambiguous' -and $rule.id -cin $_.decision.candidates.id
+        })
+        $matchedTerms = @($unique | ForEach-Object { $_.decision.selected.matched })
+        $vetoed = @(foreach ($case in $passing) {
+            $veto = $case.decision.excluded | Where-Object id -CEQ $rule.id
+            if ($veto) { [pscustomobject]@{ name = $case.name; terms = $veto.excludedBy } }
+        })
+        $vetoTerms = @($vetoed | ForEach-Object terms)
+        [pscustomobject]@{
+            id = $rule.id
+            uniqueCases = @($unique | ForEach-Object name)
+            ambiguousCases = @($ambiguous | ForEach-Object name)
+            vetoCases = $vetoed
+            unverifiedTriggers = @($rule.any | Where-Object { $_ -cnotin $matchedTerms })
+            unverifiedExclusions = @($rule.exclude | Where-Object { $_ -and $_ -cnotin $vetoTerms })
+        }
+    })
+    $gaps = @($entries | Where-Object { -not $_.uniqueCases.Count -or $_.unverifiedTriggers.Count -or $_.unverifiedExclusions.Count })
+    return [pscustomobject]@{
+        schema = 'skill-hub.route-coverage.v1'
+        ok = ($Checked.ok -and (-not $Check -or -not $gaps.Count))
+        casePassed = $Checked.passed
+        caseFailed = $Checked.failed
+        failedCases = @($Checked.cases | Where-Object { -not $_.ok })
+        skillsWithGaps = $gaps.Count
+        skills = $entries
+    }
 }
 
 function Invoke-RouteReview {
@@ -2029,6 +2065,7 @@ skill-hub v$script:Version
   skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-ReadMatch]  判定技能路由，可同时读取唯一命中
   skill-hub.ps1 read <技能 ID> -ExpectedSha256 <哈希>  核对并读取索引内的技能
   skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
+  skill-hub.ps1 route-coverage <用例文件> [-Routes <规则文件>] [-Check] [-Json]  检查触发词和排除词的用例覆盖
   skill-hub.ps1 route-review <用例文件> -ProposedRoutes <规则文件> [-Routes <当前规则>] [-Json]  检查规则变更影响
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
@@ -2094,6 +2131,23 @@ switch ($Command.ToLower()) {
                 if ($change.blocked) { Write-Bad "$line ($($change.reasons -join ', '))" }
                 elseif ($change.reviewedBy) { Write-Ok "$line [reviewed: $($change.reviewedBy)]" }
                 else { Write-Dim $line }
+            }
+        }
+        if (-not $report.ok) { exit 1 }
+    }
+    'route-coverage' {
+        if (@($Query).Count -ne 1) { throw 'Provide one routing cases file.' }
+        $rules = @(Read-RouteRules (Get-RouteIndex))
+        $checked = Invoke-RouteCheck @(Read-RouteCases $Query[0]) $rules
+        $report = Get-RouteCoverage $rules $checked
+        if ($Json) { ConvertTo-Json -InputObject $report -Depth 9 }
+        else {
+            Write-Host "$($report.casePassed) passed, $($report.caseFailed) failed; $($report.skillsWithGaps) skills with coverage gaps"
+            foreach ($failure in $report.failedCases) { Write-Bad "Case failed: $($failure.name)" }
+            foreach ($entry in $report.skills) {
+                Write-Host "  $($entry.id) · $($entry.uniqueCases.Count) unique, $($entry.ambiguousCases.Count) ambiguous, $($entry.vetoCases.Count) excluded"
+                if ($entry.unverifiedTriggers.Count) { Write-Dim "Unverified trigger phrases: $($entry.unverifiedTriggers -join ', ')" }
+                if ($entry.unverifiedExclusions.Count) { Write-Dim "Unverified exclusions: $($entry.unverifiedExclusions -join ', ')" }
             }
         }
         if (-not $report.ok) { exit 1 }
