@@ -1,0 +1,134 @@
+"""Build and verify a Skill Hub candidate ZIP from a Git commit on Windows."""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+
+REPO = Path(__file__).resolve().parent.parent
+ENGINES = ("powershell.exe", "pwsh.exe")
+SUITES = {
+    "selftest": r"通过\s+(\d+)\s*·\s*失败\s+0",
+    "release": r"Passed (\d+) release checks\.",
+    "upgrade": r"Passed (\d+) upgrade checks\.",
+}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args], cwd=REPO)
+
+
+def decoder(raw):
+    try:
+        return raw.decode("utf8")
+    except UnicodeDecodeError:
+        return raw.decode("gb18030", errors="replace")
+
+
+def verify_engine(engine, extracted, baseline, temp):
+    scratch = temp / engine
+    scratch.mkdir()
+    env = dict(os.environ, TEMP=str(scratch), TMP=str(scratch))
+    runs = []
+    for suite, pattern in SUITES.items():
+        command = [engine, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(extracted / f"tests/{suite}.ps1")]
+        if suite == "upgrade":
+            command += ["-PreviousScript", str(baseline)]
+        result = subprocess.run(command, cwd=extracted, env=env, capture_output=True, timeout=360)
+        output = decoder(result.stdout + result.stderr)
+        summary = re.search(pattern, output)
+        if result.returncode or not summary:
+            raise RuntimeError(f"{engine} {suite} failed (exit {result.returncode})\n{output[-4000:]}")
+        count = int(summary.group(1))
+        print(f"{engine} {suite}: {count} checks passed", file=sys.stderr, flush=True)
+        runs.append({"engine": engine, "suite": suite, "passed": count})
+    return runs
+
+
+def publish_local(output, artifacts):
+    output.mkdir(parents=True, exist_ok=True)
+    for name, content in artifacts.items():
+        target = output / name
+        if target.exists() and target.read_bytes() != content:
+            raise FileExistsError(f"Existing artifact differs: {target}")
+    with tempfile.TemporaryDirectory(prefix=".skill-hub-stage-", dir=output) as directory:
+        stage = Path(directory)
+        for name, content in artifacts.items():
+            target = output / name
+            if target.exists() and target.read_bytes() == content:
+                continue
+            source = stage / name
+            source.write_bytes(content)
+            try:
+                source.rename(target)
+            except FileExistsError:
+                if target.read_bytes() != content:
+                    raise
+
+
+def package(revision, output):
+    commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode("ascii").strip()
+    source = git("show", f"{commit}:skill-hub.ps1").decode("utf-8-sig")
+    match = re.search(r"(?m)^\$script:Version = '([0-9]+\.[0-9]+\.[0-9]+)'$", source)
+    if not match:
+        raise ValueError("The selected commit has no supported Skill Hub version.")
+    label = f"skill-hub-v{match.group(1)}"
+    baseline_commit = (REPO / "tests/upgrade-baseline.txt").read_text(encoding="ascii").strip()
+
+    with tempfile.TemporaryDirectory(prefix="skill-hub-package-") as directory:
+        temp = Path(directory)
+        archive = temp / f"{label}.zip"
+        repeat = temp / "repeat.zip"
+        for target in (archive, repeat):
+            git("archive", "--format=zip", f"--prefix={label}/", "-o", str(target), commit)
+        data = archive.read_bytes()
+        if data != repeat.read_bytes():
+            raise RuntimeError("Repeated archives differ.")
+        digest = hashlib.sha256(data).hexdigest()
+        with zipfile.ZipFile(archive) as bundle:
+            bundle.extractall(temp)
+        extracted = temp / label
+        for private in ("skill-hub.config.json", ".demo", ".git"):
+            if (extracted / private).exists():
+                raise RuntimeError(f"Unexpected private entry in the source archive: {private}")
+
+        baseline = temp / "previous-skill-hub.ps1"
+        baseline.write_bytes(git("show", f"{baseline_commit}:skill-hub.ps1"))
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            batches = pool.map(lambda engine: verify_engine(engine, extracted, baseline, temp), ENGINES)
+            checks = [run for engine_runs in batches for run in engine_runs]
+        report = {"commit": commit, "upgradeBaseline": baseline_commit, "sha256": digest, "tests": checks}
+        publish_local(output, {
+            archive.name: data,
+            archive.name + ".sha256": f"{digest}  {archive.name}\n".encode("ascii"),
+            "release-verification.json": (json.dumps(report, indent=2) + "\n").encode("utf8"),
+        })
+    return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--revision", default="HEAD", help="Git commit or tag to archive")
+    parser.add_argument("--output", required=True, type=Path, help="Output directory for this candidate")
+    args = parser.parse_args()
+    if os.name != "nt":
+        parser.error("Candidate checks need Windows PowerShell and PowerShell 7 on Windows.")
+    try:
+        report = package(args.revision, args.output.resolve())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    print(json.dumps(report, indent=2))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

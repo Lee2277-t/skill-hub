@@ -298,6 +298,12 @@ GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本�
 
 GitHub Actions 还运行 v1.3.0 的跨版本验收。本地可用 `tests/upgrade.ps1 -PreviousScript 'C:\path\to\v1.3.0\skill-hub.ps1'` 复跑。它用指定旧脚本实际安装临时项目，再用当前版本验证迁移、启动说明和回滚。
 
+维护者可以用 Python 在带 Git 历史的 Windows 克隆里生成候选包。脚本默认使用当前提交，也可用 `--revision` 选择指定提交。它会重复归档校验 ZIP 字节，从 ZIP 解压运行双 PowerShell 回归和跨版本升级，再写入 ZIP、SHA-256 和验收记录。已有内容不同的产物会保留，并提示选择另一个输出目录。
+
+```powershell
+python tools/package_candidate.py --output 'C:\path\to\candidate'
+```
+
 ## 许可
 
 AGPL-3.0-only。
