@@ -13,6 +13,7 @@ $new = Join-Path $work 'New package'
 $links = Join-Path $project '.agents/skills'
 $guide = Join-Path $project 'AGENTS.override.md'
 $baseGuide = Join-Path $project 'AGENTS.md'
+$fresh = Join-Path $work 'No previous guide'
 $utf8 = New-Object Text.UTF8Encoding($true)
 $script:Checks = 0
 
@@ -69,17 +70,29 @@ try {
         ($prior.links | Where-Object name -eq 'meeting-actions').status -eq 'conflict' -and
         ($prior.links | Where-Object name -eq 'release-checklist').status -eq 'broken-link')
 
-    $migrate = @('doctor', '-Project', $project, '-FromIndex', $oldIndex, '-Fix', '-Json')
+    $cases = Join-Path $new 'examples/routing-cases.demo.json'
+    $migrate = @('doctor', '-Project', $project, '-FromIndex', $oldIndex, '-Launch', '-Cases', $cases, '-Fix', '-Json')
+    $previousGuideBytes = [IO.File]::ReadAllBytes($guide)
+    $previousGuideHash = (Get-FileHash -LiteralPath $guide).Hash
     $preview = Run-Hub $newTool ($migrate + '-DryRun') | ConvertFrom-Json
     Assert-Upgrade 'Preview recognizes only the old index links and writes no journal or files' (
-        @($preview.links | Where-Object action -eq 'planned-move').Count -eq 2 -and -not $preview.journal -and
+        @($preview.links | Where-Object action -eq 'planned-move').Count -eq 2 -and $preview.launch.action -eq 'planned' -and -not $preview.journal -and
         (Get-Item -LiteralPath $meetingLink -Force).Target -contains $oldMeeting -and
         $hashes -ceq ((Get-FileHash -LiteralPath @($guide, $baseGuide, $oldIndex, $newIndex)).Hash -join ','))
 
+    [IO.File]::WriteAllText($guide, ([IO.File]::ReadAllText($guide)).Replace('<!-- SKILL-HUB:END -->', 'Missing closing marker'), $utf8)
+    $blocked = Run-Hub $newTool $migrate 1 | ConvertFrom-Json
+    [IO.File]::WriteAllBytes($guide, $previousGuideBytes)
+    Assert-Upgrade 'A malformed launch block holds the combined upgrade before any link moves' (
+        $blocked.launch.status -eq 'blocked' -and -not $blocked.journal -and
+        (Get-Item -LiteralPath $meetingLink -Force).Target -contains $oldMeeting)
+
     $applied = Run-Hub $newTool $migrate | ConvertFrom-Json
     $records = @(Get-Content -LiteralPath $applied.journal -Encoding utf8 | ForEach-Object { ConvertFrom-Json -InputObject $_ })
-    Assert-Upgrade 'Both usable and broken old junctions move to the new indexed targets' (
-        @($applied.links | Where-Object action -eq 'relocated').Count -eq 2 -and $records.Count -eq 2 -and
+    Assert-Upgrade 'Usable and broken old junctions move and share one journal with the launch change' (
+        @($applied.links | Where-Object action -eq 'relocated').Count -eq 2 -and
+        @($records | Where-Object kind -ceq 'project-relink').Count -eq 2 -and
+        @($records | Where-Object kind -ceq 'project-guide').Count -eq 1 -and
         [IO.File]::ReadAllText((Join-Path $releaseLink 'SKILL.md')).Contains('[DEMO-RELEASE]') -and
         (Get-Item -LiteralPath $releaseLink -Force).Target -contains (Join-Path $new 'examples\skills\发布\release-checklist'))
 
@@ -88,8 +101,7 @@ try {
         -not $again.journal -and (Get-Item -LiteralPath $unrelated -Force).Target -contains $foreign -and
         [IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -ceq 'Team owned')
 
-    $cases = Join-Path $new 'examples/routing-cases.demo.json'
-    $startup = Run-Hub $newTool @('doctor', '-Project', $project, '-Launch', '-Cases', $cases, '-Fix', '-Json') | ConvertFrom-Json
+    $startup = $applied
     $rules = [IO.File]::ReadAllText($guide)
     $routeCommand = ($rules -split '\r?\n' | Where-Object { $_ -like 'powershell.exe* route *' }) -replace '完整任务', '整理会后待办'
     $decision = & ([scriptblock]::Create($routeCommand)) | ConvertFrom-Json
@@ -103,14 +115,15 @@ try {
 
     $rollback = @('rollback', '-Project', $project, '-Journal', $applied.journal, '-Json')
     $planned = Run-Hub $newTool ($rollback + '-DryRun') | ConvertFrom-Json
-    Assert-Upgrade 'Rollback preview leaves both migrated links in place' (
-        @($planned.outcomes | Where-Object status -eq 'planned').Count -eq 2 -and
+    Assert-Upgrade 'Rollback preview leaves both migrated links and the new launch block in place' (
+        @($planned.outcomes | Where-Object status -eq 'planned').Count -eq 3 -and [IO.File]::ReadAllText($guide) -ceq $rules -and
         [IO.File]::ReadAllText((Join-Path $releaseLink 'SKILL.md')).Contains('[DEMO-RELEASE]'))
     $fullRollback = Run-Hub $newTool $rollback | ConvertFrom-Json
     $repeatRollback = Run-Hub $newTool $rollback | ConvertFrom-Json
-    Assert-Upgrade 'Rollback restores both targets and can safely be repeated' (
-        @($fullRollback.outcomes | Where-Object status -eq 'restored').Count -eq 2 -and
-        @($repeatRollback.outcomes | Where-Object status -eq 'skipped').Count -eq 2 -and
+    Assert-Upgrade 'Rollback restores both targets and the original guide bytes and can be repeated' (
+        @($fullRollback.outcomes | Where-Object status -eq 'restored').Count -eq 3 -and
+        @($repeatRollback.outcomes | Where-Object status -eq 'skipped').Count -eq 3 -and
+        (Get-FileHash -LiteralPath $guide).Hash -ceq $previousGuideHash -and
         (Get-Item -LiteralPath $meetingLink -Force).Target -contains $oldMeeting -and
         (Get-Item -LiteralPath $releaseLink -Force).Target -contains $oldRelease)
     $reapplied = Run-Hub $newTool $migrate | ConvertFrom-Json
@@ -118,19 +131,30 @@ try {
     [IO.Directory]::Delete($meetingLink, $false)
     [IO.Directory]::CreateDirectory($meetingLink) | Out-Null
     [IO.File]::WriteAllText((Join-Path $meetingLink 'SKILL.md'), 'New team replacement', $utf8)
+    [IO.File]::AppendAllText($guide, "Team edit after upgrade`r`n", [Text.Encoding]::UTF8)
     [IO.Directory]::Delete($releaseLink, $false)
     $rolled = Run-Hub $newTool $rollback | ConvertFrom-Json
     Assert-Upgrade 'Rollback can restore a broken old junction at an empty slot and skips user changes' (
         ($rolled.outcomes | Where-Object path -eq $releaseLink).status -eq 'restored' -and
         ($rolled.outcomes | Where-Object path -eq $meetingLink).status -eq 'skipped' -and
+        ($rolled.outcomes | Where-Object kind -ceq 'project-guide').status -eq 'skipped' -and
+        [IO.File]::ReadAllText($guide).EndsWith("Team edit after upgrade`r`n") -and
         (Get-Item -LiteralPath $releaseLink -Force).Target -contains $oldRelease -and
         [IO.File]::ReadAllText((Join-Path $meetingLink 'SKILL.md')) -ceq 'New team replacement')
+    [IO.Directory]::CreateDirectory($fresh) | Out-Null
+    $freshApplied = Run-Hub $newTool @('doctor', '-Project', $fresh, '-FromIndex', $oldIndex, '-Launch', '-Fix', '-Json') | ConvertFrom-Json
+    $freshGuide = Join-Path $fresh 'AGENTS.md'
+    $freshExisted = Test-Path -LiteralPath $freshGuide -PathType Leaf
+    $freshRolled = Run-Hub $newTool @('rollback', '-Project', $fresh, '-Journal', $freshApplied.journal, '-Json') | ConvertFrom-Json
+    Assert-Upgrade 'A newly created guide can be rolled back to an absent file in a single journal' (
+        $freshExisted -and -not (Test-Path -LiteralPath $freshGuide) -and
+        ($freshRolled.outcomes | Where-Object kind -ceq 'project-guide').status -eq 'restored')
     Write-Host "Passed $script:Checks upgrade checks."
 } finally {
     $item = Get-Item -LiteralPath $work -Force -ErrorAction SilentlyContinue
     if ($item -and $item.Parent.FullName -eq $temp -and $item.Name -like 'skill-hub-upgrade-*' -and
         -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-        foreach ($dir in @($links, (Split-Path -Parent $links))) {
+        foreach ($dir in @($links, (Split-Path -Parent $links), (Join-Path $fresh '.agents/skills'))) {
             if (Test-Path -LiteralPath $dir -PathType Container) {
                 foreach ($junction in (Get-ChildItem -LiteralPath $dir -Force | Where-Object LinkType -eq 'Junction')) {
                     [IO.Directory]::Delete($junction.FullName, $false)

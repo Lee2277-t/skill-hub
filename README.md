@@ -79,14 +79,13 @@ JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `r
 ```powershell
 $project = 'C:\path\to\project'
 $previous = 'C:\path\to\previous\index.json'
-.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Fix -DryRun -Json
-.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Fix -Json
-.\skill-hub.ps1 doctor -Project $project -Launch -Fix -Check
+.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Launch -Fix -DryRun -Json
+.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Launch -Fix -Check -Json
 ```
 
-预览里的 `planned-move` 是可迁移项。只有当前联接准确指向旧索引中同名技能的唯一来源，且新版也存在有效的唯一来源，才会迁移。项目自己的技能和指向无关目录的联接保留。最后一条命令更新项目启动说明，并检查结果。若项目保留了同名的自有技能，报告会保留这项冲突供核对。使用 Codex MCP 时，将客户端配置中的脚本路径更新到新版安装目录。
+预览里的 `planned-move` 是可迁移项。只有当前联接准确指向旧索引中同名技能的唯一来源，且新版也存在有效的唯一来源，才会迁移。项目自己的技能和指向无关目录的联接保留。结合 `-Launch` 时，同一轮还会更新项目启动说明；说明无法安全写入或路由不可用时，本轮暂不迁移技能联接。同名的自有技能会作为冲突保留供核对。使用 Codex MCP 时，将客户端配置中的脚本路径更新到新版安装目录。
 
-迁移会把原联接保留在项目的 `.agents` 目录下，并在 JSON 输出的 `journal` 字段给出回滚日志。用上节的 `rollback -Project … -Journal …` 可以预览或恢复原联接。回滚会跳过后来由团队替换的位置。旧目标若已迁走，恢复的旧联接会保持原来的失效状态。启动说明由安装器独立备份，可按需恢复 `AGENTS.md` 或当前生效的 `AGENTS.override.md`。
+JSON 输出的 `journal` 同时记录原技能联接和本轮改动的启动说明。用上节的 `rollback -Project … -Journal …` 可以预览或恢复两者。回滚会跳过后来由团队替换的联接或修改过的启动文件。旧技能目录若已搬走，恢复的旧联接会回到原来的失效状态。
 
 ### Codex 只读 MCP（可选）
 

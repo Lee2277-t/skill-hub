@@ -58,7 +58,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.10.0'
+$script:Version = '1.11.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -901,7 +901,7 @@ function Get-InstructionBlock {
 }
 
 function Write-InstructionBlock {
-    param([string]$FilePath, [string]$Label, $Plan, [switch]$Quiet)
+    param([string]$FilePath, [string]$Label, $Plan, [switch]$Quiet, [string]$UpgradeProject)
 
     if ($Plan.status -ceq 'current') { if (-not $Quiet) { Write-Ok "[$Label] 已是最新：$FilePath" }; return }
     if ($DryRun) { Write-Dim "[$Label] 计划写入：$FilePath"; return }
@@ -911,14 +911,29 @@ function Write-InstructionBlock {
     $temporary = "$FilePath.$([guid]::NewGuid().ToString('N')).tmp"
     try {
         [IO.File]::WriteAllText($temporary, $Plan.updated, $Plan.encoding)
+        $backup = $null
         if ($null -ne $Plan.bytes) {
             $current = Get-Item -LiteralPath $FilePath -Force
             if ($current.PSIsContainer -or ($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
                 [Convert]::ToBase64String([IO.File]::ReadAllBytes($FilePath)) -cne [Convert]::ToBase64String($Plan.bytes)) {
                 throw "[$Label] 规则文件刚被其他进程修改：$FilePath"
             }
-            [IO.File]::Replace($temporary, $FilePath, "$FilePath.skill-hub-$([guid]::NewGuid().ToString('N')).bak")
-        } else { [IO.File]::Move($temporary, $FilePath) }
+            $backup = "$FilePath.skill-hub-$([guid]::NewGuid().ToString('N')).bak"
+        }
+        if ($UpgradeProject) {
+            $before = $null
+            if ($backup) {
+                $original = [IO.MemoryStream]::new([byte[]]$Plan.bytes)
+                try { $before = (Get-FileHash -InputStream $original -Algorithm SHA256).Hash }
+                finally { $original.Dispose() }
+            }
+            Add-RepairJournalEntry @{
+                kind = 'project-guide'; project = $UpgradeProject; path = $FilePath; backup = $backup
+                before = $before; after = (Get-FileHash -LiteralPath $temporary -Algorithm SHA256).Hash
+            }
+        }
+        if ($backup) { [IO.File]::Replace($temporary, $FilePath, $backup) }
+        else { [IO.File]::Move($temporary, $FilePath) }
     } finally {
         [IO.File]::Delete($temporary)
     }
@@ -1179,7 +1194,8 @@ function Get-ProjectLaunchReport {
             (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified')) {
             if ($DryRun) { $report.action = 'planned' }
             else {
-                Write-InstructionBlock -FilePath $report.path -Label '项目启动规则' -Plan $plan -Quiet
+                $upgradeProject = if ($FromIndex) { $ProjectRoot }
+                Write-InstructionBlock -FilePath $report.path -Label '项目启动规则' -Plan $plan -Quiet -UpgradeProject $upgradeProject
                 $report.status = 'current'
                 $report.action = 'updated'
             }
@@ -1209,7 +1225,11 @@ function Invoke-ProjectDoctor {
     }
     $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
         ($SkillLock -and $launchReport.skillLock.status -cne 'verified')
-    if ($index -and $Fix -and -not $validationFailed) {
+    $guideBlocked = $FromIndex -and $Launch -and (
+        $launchReport.routing.status -notin @('disabled', 'ready') -or
+        ($launchReport.status -cne 'current' -and $launchReport.action -cne 'planned')
+    )
+    if ($index -and $Fix -and -not $validationFailed -and -not $guideBlocked) {
         if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
         Connect-ProjectSkillLinks -Links $links -Destination $destination
     }
@@ -1473,8 +1493,43 @@ function Invoke-Rollback {
             $status = 'skipped'
             $detail = '已恢复、未执行，或当前文件已变更。'
             try {
-                if ($Project -and $entry.kind -notin @('project-link', 'project-relink')) { throw '此日志包含非项目操作，请使用对应的回滚方式。' }
+                if ($Project -and $entry.kind -notin @('project-link', 'project-relink', 'project-guide')) { throw '此日志包含非项目操作，请使用对应的回滚方式。' }
                 switch ($entry.kind) {
+                    'project-guide' {
+                        if (-not $Project) { throw '请用 -Project 指定原来的项目目录。' }
+                        $destination = Get-ProjectSkillDirectory -ProjectPath $Project
+                        $root = Split-Path -Parent (Split-Path -Parent $destination)
+                        $name = Split-Path -Leaf $entry.path
+                        if ($entry.project -ine $root -or $name -notin @('AGENTS.md', 'AGENTS.override.md') -or
+                            $entry.path -ine (Join-Path $root $name) -or $entry.after -notmatch '\A[a-f0-9]{64}\z') {
+                            throw '日志中的启动规则与项目不符。'
+                        }
+                        $item = Get-Item -LiteralPath $entry.path -Force -ErrorAction SilentlyContinue
+                        if (-not $item -or $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                            (Get-FileHash -LiteralPath $entry.path).Hash -ine $entry.after) { break }
+                        if ($entry.before) {
+                            $pattern = '\A' + [regex]::Escape($entry.path) + '\.skill-hub-[a-f0-9]{32}\.bak\z'
+                            if ($entry.backup -notmatch $pattern -or $entry.before -notmatch '\A[a-f0-9]{64}\z') {
+                                throw '启动规则备份路径或哈希与日志不符。'
+                            }
+                            $backup = Get-Item -LiteralPath $entry.backup -Force -ErrorAction SilentlyContinue
+                            if (-not $backup -or $backup.PSIsContainer -or ($backup.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                                (Get-FileHash -LiteralPath $backup.FullName).Hash -ine $entry.before) {
+                                throw '启动规则备份缺失或已变更。'
+                            }
+                        }
+                        if (-not $DryRun) {
+                            if ($entry.before) {
+                                $copy = "$($entry.path).$([guid]::NewGuid().ToString('N')).tmp"
+                                try {
+                                    [IO.File]::Copy($entry.backup, $copy)
+                                    [IO.File]::Replace($copy, $entry.path, [System.Management.Automation.Language.NullString]::Value)
+                                } finally { [IO.File]::Delete($copy) }
+                            } else { [IO.File]::Delete($entry.path) }
+                        }
+                        $status = if ($DryRun) { 'planned' } else { 'restored' }
+                        $detail = '恢复升级前的项目启动规则。'
+                    }
                     { $_ -in @('project-link', 'project-relink') } {
                         if (-not $Project) { throw '请用 -Project 指定原来的项目目录。' }
                         $destination = Get-ProjectSkillDirectory -ProjectPath $Project
