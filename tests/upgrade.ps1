@@ -88,11 +88,13 @@ try {
         -not $again.journal -and (Get-Item -LiteralPath $unrelated -Force).Target -contains $foreign -and
         [IO.File]::ReadAllText((Join-Path $personal 'SKILL.md')) -ceq 'Team owned')
 
-    Run-Hub $newTool @('install', '-Project', $project) | Out-Null
+    $startup = Run-Hub $newTool @('doctor', '-Project', $project, '-Launch', '-Fix', '-Json') | ConvertFrom-Json
     $rules = [IO.File]::ReadAllText($guide)
     $routeCommand = ($rules -split '\r?\n' | Where-Object { $_ -like 'powershell.exe* route *' }) -replace '完整任务', '整理会后待办'
     $decision = & ([scriptblock]::Create($routeCommand)) | ConvertFrom-Json
-    Assert-Upgrade 'Refreshing the launch instructions preserves the override and routes through the new package' (
+    Assert-Upgrade 'Refreshing the launch instructions preserves the override, reports conflicts and routes through the new package' (
+        $startup.launch.action -eq 'updated' -and $startup.launch.status -eq 'current' -and -not $startup.ready -and
+        ($startup.links | Where-Object name -eq 'release-announcement').status -eq 'conflict' -and
         $rules.StartsWith("Team override before the block`r`n") -and $rules.EndsWith("Team note after the block`r`n") -and
         [IO.File]::ReadAllBytes($guide)[0] -eq 239 -and $rules.Contains($newTool) -and -not $rules.Contains($oldTool) -and
         [IO.File]::ReadAllText($baseGuide) -ceq 'Team base file' -and $decision.selected.id -ceq '协作\meeting-actions')

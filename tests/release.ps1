@@ -133,6 +133,57 @@ try {
     $foreignHash = (Get-FileHash -LiteralPath $override).Hash
     Run-Hub -Arguments @('install') -ExitCode 1 | Out-Null
     Assert-Test 'Unsupported encoding leaves the original instructions intact' ((Get-FileHash -LiteralPath $override).Hash -eq $foreignHash)
+    $launchProject = Join-Path $work '启动验收项目'
+    [IO.Directory]::CreateDirectory($launchProject) | Out-Null
+    Run-Hub @('install', '-Project', $launchProject) | Out-Null
+    $launchBase = Join-Path $launchProject 'AGENTS.md'
+    $launchOverride = Join-Path $launchProject 'AGENTS.override.md'
+    $baseHash = (Get-FileHash -LiteralPath $launchBase).Hash
+    $launchArgs = @('doctor', '-Project', $launchProject, '-Launch', '-Json')
+    Write-Text $launchOverride "Team instructions`r`n"
+    $launchHash = (Get-FileHash -LiteralPath $launchOverride).Hash
+    $baseline = Run-Hub @('doctor', '-Project', $launchProject, '-Check', '-Json') | ConvertFrom-Json
+    $shadowed = Run-Hub -Arguments ($launchArgs + '-Check') -ExitCode 1 | ConvertFrom-Json
+    $launchPreview = Run-Hub ($launchArgs + @('-Fix', '-DryRun')) | ConvertFrom-Json
+    Assert-Test 'Launch gate detects a real override hiding an otherwise working installation and previews without writes' (
+        @($baseline.links | Where-Object status -ne 'linked').Count -eq 0 -and
+        $shadowed.launch.path -eq $launchOverride -and $shadowed.launch.status -eq 'missing-block' -and
+        $launchPreview.launch.action -eq 'planned' -and $launchHash -ceq (Get-FileHash -LiteralPath $launchOverride).Hash)
+
+    $updatedLaunch = Run-Hub ($launchArgs + @('-Fix', '-Check')) | ConvertFrom-Json
+    $cleanOverride = [IO.File]::ReadAllText($launchOverride)
+    Assert-Test 'Launch fix writes only the effective instruction block and leaves a prior copy' (
+        $updatedLaunch.ready -and $updatedLaunch.launch.action -eq 'updated' -and $updatedLaunch.launch.routing.ruleCount -eq 3 -and
+        $cleanOverride.StartsWith("Team instructions`r`n") -and (Get-FileHash -LiteralPath $launchBase).Hash -ceq $baseHash -and
+        @(Get-ChildItem -LiteralPath $launchProject -Filter 'AGENTS.override.md.skill-hub-*.bak').Count -eq 1)
+    Write-Text $launchOverride $cleanOverride.Replace($tool, (Join-Path $work 'retired\skill-hub.ps1'))
+    $staleLaunch = Run-Hub -Arguments ($launchArgs + '-Check') -ExitCode 1 | ConvertFrom-Json
+    $fixedLaunch = Run-Hub ($launchArgs + @('-Fix', '-Check')) | ConvertFrom-Json
+    $repeatLaunch = Run-Hub ($launchArgs + @('-Fix', '-Check')) | ConvertFrom-Json
+    Assert-Test 'Launch check identifies an obsolete command and the fix is idempotent' (
+        $staleLaunch.launch.status -eq 'stale-block' -and $fixedLaunch.launch.action -eq 'updated' -and
+        $repeatLaunch.ready -and -not $repeatLaunch.launch.action -and [IO.File]::ReadAllText($launchOverride) -ceq $cleanOverride)
+
+    $launchSkill = Join-Path $work 'examples/skills/协作/meeting-actions/SKILL.md'
+    $launchSkillBytes = [IO.File]::ReadAllBytes($launchSkill)
+    [IO.File]::AppendAllText($launchSkill, 'Edited after indexing')
+    $badRead = Run-Hub -Arguments ($launchArgs + '-Check') -ExitCode 1 | ConvertFrom-Json
+    [IO.File]::WriteAllBytes($launchSkill, $launchSkillBytes)
+    $badRules = Run-Hub -Arguments ($launchArgs + @('-Routes', (Join-Path $work 'absent-routes.json'), '-Fix')) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Launch gate fails for changed routed content or invalid rules and never installs invalid guidance' (
+        $badRead.launch.status -eq 'current' -and $badRead.launch.routing.status -eq 'unreadable-skills' -and
+        $badRead.launch.routing.issues[0].id -ceq '协作\meeting-actions' -and
+        $badRules.launch.routing.status -eq 'invalid-rules' -and -not $badRules.launch.action -and
+        [IO.File]::ReadAllText($launchOverride) -ceq $cleanOverride)
+    $invalidGuide = $cleanOverride.Replace('<!-- SKILL-HUB:END -->', 'missing end marker')
+    Write-Text $launchOverride $invalidGuide
+    $blockedLaunch = Run-Hub -Arguments ($launchArgs + '-Fix') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Malformed instructions fail closed and keep the team file byte-for-byte' (
+        $blockedLaunch.launch.status -eq 'blocked' -and [IO.File]::ReadAllText($launchOverride) -ceq $invalidGuide)
+    $launchLinks = Join-Path $launchProject '.agents/skills'
+    foreach ($junction in (Get-ChildItem -LiteralPath $launchLinks -Directory | Where-Object LinkType -eq 'Junction')) {
+        [IO.Directory]::Delete($junction.FullName, $false)
+    }
     $project = Join-Path $work '共享项目'
     [IO.Directory]::CreateDirectory($project) | Out-Null
     $projectRule = Join-Path $project 'AGENTS.md'

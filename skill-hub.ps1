@@ -34,6 +34,7 @@ param(
     [string]$Journal = '',
     [string]$Project = '',
     [string]$FromIndex = '',
+    [switch]$Launch,
     [string]$Routes = '',
     [string]$ProposedRoutes = '',
     [string]$ExpectedSha256 = '',
@@ -54,7 +55,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.4.0'
+$script:Version = '1.5.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -770,17 +771,19 @@ description: Search the configured local skill library before reusable workflows
 
 # ---------------------------------------------------------------- install
 
-function Set-MarkedBlock {
-    param([string]$FilePath, [string]$Block, [string]$Label, [switch]$ValidateOnly)
+function Get-InstructionBlock {
+    param([string]$FilePath, [string]$Block, [string]$Label)
 
     $begin = '<!-- SKILL-HUB:BEGIN'
     $end = '<!-- SKILL-HUB:END -->'
-    $present = Test-Path -LiteralPath $FilePath -PathType Leaf
+    $item = Get-Item -LiteralPath $FilePath -Force -ErrorAction SilentlyContinue
+    if ($item -and ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint))) {
+        throw "[$Label] 规则文件必须是普通文件：$FilePath"
+    }
     $encoding = New-Object System.Text.UTF8Encoding($false, $true)
     $existing = ''
-    if ($present) {
-        $item = Get-Item -LiteralPath $FilePath -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "[$Label] 规则文件是链接，请配置真实目标：$FilePath" }
+    $bytes = $null
+    if ($item) {
         $bytes = [IO.File]::ReadAllBytes($FilePath)
         $bom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
         $encoding = New-Object System.Text.UTF8Encoding($bom, $true)
@@ -804,17 +807,25 @@ function Set-MarkedBlock {
     } else {
         $blockForFile + $newline
     }
-    if ($ValidateOnly) { return }
-    if ($updated -ceq $existing) { Write-Ok "[$Label] 已是最新：$FilePath"; return }
+    $status = if ($updated -ceq $existing) { 'current' } elseif ($matchesFound.Count) { 'stale-block' } else { 'missing-block' }
+    [pscustomobject]@{ status = $status; bytes = $bytes; updated = $updated; encoding = $encoding }
+}
+
+function Write-InstructionBlock {
+    param([string]$FilePath, [string]$Label, $Plan, [switch]$Quiet)
+
+    if ($Plan.status -ceq 'current') { if (-not $Quiet) { Write-Ok "[$Label] 已是最新：$FilePath" }; return }
     if ($DryRun) { Write-Dim "[$Label] 计划写入：$FilePath"; return }
 
     $dir = Split-Path -Parent $FilePath
     if (-not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
     $temporary = "$FilePath.$([guid]::NewGuid().ToString('N')).tmp"
     try {
-        [IO.File]::WriteAllText($temporary, $updated, $encoding)
-        if ($present) {
-            if ([Convert]::ToBase64String([IO.File]::ReadAllBytes($FilePath)) -cne [Convert]::ToBase64String($bytes)) {
+        [IO.File]::WriteAllText($temporary, $Plan.updated, $Plan.encoding)
+        if ($null -ne $Plan.bytes) {
+            $current = Get-Item -LiteralPath $FilePath -Force
+            if ($current.PSIsContainer -or ($current.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                [Convert]::ToBase64String([IO.File]::ReadAllBytes($FilePath)) -cne [Convert]::ToBase64String($Plan.bytes)) {
                 throw "[$Label] 规则文件刚被其他进程修改：$FilePath"
             }
             [IO.File]::Replace($temporary, $FilePath, "$FilePath.skill-hub-$([guid]::NewGuid().ToString('N')).bak")
@@ -822,7 +833,22 @@ function Set-MarkedBlock {
     } finally {
         [IO.File]::Delete($temporary)
     }
-    Write-Ok "[$Label] 已写入：$FilePath"
+    if (-not $Quiet) { Write-Ok "[$Label] 已写入：$FilePath" }
+}
+
+function Get-EffectiveInstructionPath {
+    param([string]$Path)
+
+    if ((Split-Path -Leaf $Path) -ieq 'AGENTS.md') {
+        $override = Join-Path (Split-Path -Parent $Path) 'AGENTS.override.md'
+        $item = Get-Item -LiteralPath $override -Force -ErrorAction SilentlyContinue
+        if ($item -and -not $item.PSIsContainer -and
+            (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($item.Length -gt 0 -and -not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($override))))) {
+            return $override
+        }
+    }
+    return $Path
 }
 
 function Get-ProjectSkillDirectory {
@@ -999,9 +1025,51 @@ function Write-ProjectSkillLinks {
     if ($script:RepairJournal) { Write-Dim "修复日志：$script:RepairJournal" }
 }
 
+function Get-ProjectLaunchReport {
+    param($Index, [string]$ProjectRoot)
+
+    $report = [pscustomobject]@{
+        path = Join-Path $ProjectRoot 'AGENTS.md'
+        status = 'blocked'
+        action = $null
+        error = $null
+        routing = [pscustomobject]@{ status = 'disabled'; ruleCount = 0; issues = @() }
+    }
+    if ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
+        try {
+            $rules = @(Read-RouteRules $Index)
+            $report.routing.ruleCount = $rules.Count
+            $report.routing.issues = @(foreach ($rule in $rules) {
+                try { $null = Read-IndexedSkill -Index $Index -Id $rule.id -ExpectedSha256 $rule.skill.hash }
+                catch { [pscustomobject]@{ id = $rule.id; error = $_.Exception.Message } }
+            })
+            $report.routing.status = if ($report.routing.issues.Count) { 'unreadable-skills' } else { 'ready' }
+        } catch {
+            $report.routing.status = 'invalid-rules'
+            $report.routing.issues = @([pscustomobject]@{ id = $null; error = $_.Exception.Message })
+        }
+    }
+    try {
+        $report.path = Get-EffectiveInstructionPath $report.path
+        $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
+        $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
+        $report.status = $plan.status
+        if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready')) {
+            if ($DryRun) { $report.action = 'planned' }
+            else {
+                Write-InstructionBlock -FilePath $report.path -Label '项目启动规则' -Plan $plan -Quiet
+                $report.status = 'current'
+                $report.action = 'updated'
+            }
+        }
+    } catch { $report.status = 'blocked'; $report.error = $_.Exception.Message }
+    return $report
+}
+
 function Invoke-ProjectDoctor {
+    if ($Launch -and ($Query -join ' ').Trim()) { throw '-Launch checks the whole project. Omit the skill filter.' }
     if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
-    $index = if ($FromIndex) { Get-RouteIndex } else { Read-IndexSnapshot }
+    $index = if ($FromIndex -or $Launch) { Get-RouteIndex } else { Read-IndexSnapshot }
     $destination = Get-ProjectSkillDirectory -ProjectPath $Project
     $links = @(Get-ProjectSkillLinks -Index $index -Destination $destination)
     $filter = ($Query -join ' ').Trim()
@@ -1011,14 +1079,31 @@ function Invoke-ProjectDoctor {
         if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
         Connect-ProjectSkillLinks -Links $links -Destination $destination
     }
+    $report = [ordered]@{ directory = $destination; links = $links; journal = $script:RepairJournal }
+    $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict','relocatable'))
+    $launchFailure = $false
+    if ($Launch) {
+        $report.launch = Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
+        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready'))
+        $report.ready = (-not $launchFailure -and -not $projectErrors.Count -and
+            -not @($links | Where-Object status -in @('duplicate-source', 'invalid-name')).Count)
+    }
     if ($Json) {
-        ConvertTo-Json -InputObject ([pscustomobject]@{ directory = $destination; links = $links; journal = $script:RepairJournal }) -Depth 5
+        ConvertTo-Json -InputObject ([pscustomobject]$report) -Depth 7
     } else {
         Write-H '项目技能联接'
         Write-ProjectSkillLinks -Links $links
+        if ($Launch) {
+            Write-H '新会话启动入口'
+            Write-Host "  [$($report.launch.status)] $($report.launch.path)"
+            if ($report.launch.action) { Write-Dim $report.launch.action }
+            if ($report.launch.error) { Write-Bad $report.launch.error }
+            Write-Host "  [路由 $($report.launch.routing.status)] $($report.launch.routing.ruleCount)"
+            foreach ($issue in $report.launch.routing.issues) { Write-Bad "$($issue.id) $($issue.error)" }
+        }
     }
-    $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict','relocatable'))
-    if ($links.action -contains 'failed' -or ($Check -and $projectErrors.Count)) { exit 1 }
+    if ($links.action -contains 'failed' -or ($Launch -and $Fix -and -not $DryRun -and $launchFailure) -or
+        ($Check -and ($projectErrors.Count -or ($Launch -and -not $report.ready)))) { exit 1 }
 }
 
 function Invoke-Install {
@@ -1035,20 +1120,15 @@ function Invoke-Install {
     }
     foreach ($target in $targets) {
         if (-not $target.Path) { Write-No "[$($target.Label)] 路径未配置"; continue }
-        $path = $target.Path
-        if ((Split-Path -Leaf $path) -ieq 'AGENTS.md') {
-            $override = Join-Path (Split-Path -Parent $path) 'AGENTS.override.md'
-            if ((Test-Path -LiteralPath $override -PathType Leaf) -and (Get-Item -LiteralPath $override).Length -gt 0 -and
-                -not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($override))) { $path = $override }
-        }
+        $path = Get-EffectiveInstructionPath $target.Path
+        $plan = Get-InstructionBlock -FilePath $path -Block $block -Label $target.Label
         if ($native) {
-            Set-MarkedBlock -FilePath $path -Block $block -Label $target.Label -ValidateOnly
             $links = @(Get-ProjectSkillLinks -Index $idx -Destination $destination)
             Connect-ProjectSkillLinks -Links $links -Destination $destination
             Write-ProjectSkillLinks -Links $links
             if ($links.action -contains 'failed') { exit 1 }
         }
-        Set-MarkedBlock -FilePath $path -Block $block -Label $target.Label
+        Write-InstructionBlock -FilePath $path -Label $target.Label -Plan $plan
     }
 }
 
@@ -1844,6 +1924,7 @@ skill-hub v$script:Version
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
+  skill-hub.ps1 doctor -Project <目录> -Launch [-Fix] [-Check]  检查生效规则和路由入口
   skill-hub.ps1 doctor -Project <目录> -FromIndex <旧索引> [-Fix] [-DryRun]  核对并迁移旧联接
   skill-hub.ps1 doctor -Fix [-DryRun]  修复索引并归档旧备份
   skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
@@ -1906,7 +1987,7 @@ switch ($Command.ToLower()) {
     'list' { Invoke-List }
     'sync' { Invoke-Sync }
     'doctor' {
-        if ($FromIndex -and -not $Project) { throw '-FromIndex requires -Project.' }
+        if (($FromIndex -or $Launch) -and -not $Project) { throw '-FromIndex and -Launch require -Project.' }
         if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
     }
     'rollback' { Invoke-Rollback }
