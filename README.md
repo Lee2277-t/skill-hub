@@ -10,6 +10,14 @@ Windows 上的本地技能库维护工具。它为 **Codex 和 DSH NEXT** 生成
 
 ## 五分钟试用
 
+从解压后的目录执行。命令会在临时目录建一个独立试用项目，运行启动检查和 10 个任务用例，并在 JSON 里给出项目路径和示例命中的技能 ID。可以用 `-Destination` 指定一个尚不存在的目录。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\examples\setup-demo.ps1
+```
+
+### 手动配置示例
+
 下载或克隆本仓库，在仓库目录执行。示例把索引和两个测试用规则文件写进 `.demo`。
 
 ```powershell
@@ -208,6 +216,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 ---
 
 ## 真实新会话验收
+
+已登录 Codex CLI 的 Windows 用户可以用 PowerShell 7 运行一次真实会议用例。这个脚本会先验证独立样例项目，再启动临时 Codex 会话。报告区分 MCP 握手、模型回合完成、按哈希读取，以及最终回复是否使用了样例技能。验收失败返回退出码 `1`。用 `-Case all` 复跑整套样例，或用 `-CodexExecutable` 指定本机 `codex.exe`。
+
+```powershell
+pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
+```
 
 用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 

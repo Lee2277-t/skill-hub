@@ -41,6 +41,31 @@ try {
     $archiveRoot = Join-Path $work '.demo\codex\skill-hub-backups-skills'
     Copy-Item -LiteralPath (Join-Path $work 'examples\skill-hub.demo.json') -Destination $configPath
 
+    $demoScript = Join-Path $work 'examples/setup-demo.ps1'
+    $isolated = Join-Path $work 'new demo 项目'
+    $previousConfig = (Get-FileHash -LiteralPath $configPath).Hash
+    $demo = & $engine -NoProfile -ExecutionPolicy Bypass -File $demoScript -Destination $isolated | ConvertFrom-Json
+    try {
+        Assert-Test 'One-command demo checks a fresh project and leaves its source installation alone' (
+            $LASTEXITCODE -eq 0 -and $demo.ready -and $demo.linked -eq 3 -and $demo.casesPassed -eq 10 -and
+            $demo.sampleSkill -ceq '协作\meeting-actions' -and
+            -not (Test-Path -LiteralPath $indexPath) -and (Get-FileHash -LiteralPath $configPath).Hash -ceq $previousConfig)
+        $demoConfig = Join-Path $isolated 'skill-hub.config.json'
+        $beforeDemo = (Get-FileHash -LiteralPath $demoConfig).Hash
+        $ErrorActionPreference = 'Continue'
+        try { & $engine -NoProfile -ExecutionPolicy Bypass -File $demoScript -Destination $isolated 2>&1 | Out-Null }
+        finally { $ErrorActionPreference = 'Stop' }
+        Assert-Test 'Demo setup rejects an occupied destination without changing its existing configuration' (
+            $LASTEXITCODE -eq 1 -and (Get-FileHash -LiteralPath $demoConfig).Hash -ceq $beforeDemo)
+    } finally {
+        $trialLinks = Join-Path $isolated 'sample project/.agents/skills'
+        if (Test-Path -LiteralPath $trialLinks -PathType Container) {
+            foreach ($junction in (Get-ChildItem -LiteralPath $trialLinks -Directory | Where-Object LinkType -eq 'Junction')) {
+                [IO.Directory]::Delete($junction.FullName, $false)
+            }
+        }
+    }
+
     Run-Hub @('index') | Out-Null
     $before = (Get-FileHash -LiteralPath $indexPath).Hash
     $index = Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8 | ConvertFrom-Json
