@@ -104,7 +104,8 @@ try {
     $guideBody = & ([scriptblock]::Create($readCommand))
     Assert-Test 'Generated terminal commands route and read pinned skill content from a different working directory' (
         $commands.Count -eq 2 -and $commands[0] -match ' route ' -and $commands[1] -match ' read ' -and
-        $LASTEXITCODE -eq 0 -and $decision.selected.id -ceq '协作\meeting-actions' -and ($guideBody -join "`n").Contains('[DEMO-MEETING]'))
+        $LASTEXITCODE -eq 0 -and $decision.selected.id -ceq '协作\meeting-actions' -and $decision.content.Contains('[DEMO-MEETING]') -and
+        ($guideBody -join "`n").Contains('[DEMO-MEETING]'))
     $ambiguous = Run-Hub @('find', '发布检查', '-Json') | ConvertFrom-Json
     $chosen = Run-Hub @('find', '发布检查 回滚清单 技术变更', '-Json') | ConvertFrom-Json
     $none = Run-Hub @('find', '海水盐分 [?', '-Json') | ConvertFrom-Json
@@ -386,6 +387,11 @@ try {
     $noPin = Run-Hub -Arguments @('read', $cliRoute.selected.id) -ExitCode 1
     Assert-Test 'Terminal reads require a digest and reject edited skill content' (
         $staleRead -match 'changed after indexing' -and $staleRead -notmatch 'modified after routing' -and $noPin -match 'ExpectedSha256')
+    $staleMatch = Run-Hub -Arguments @('route', '今晚做技术发布，写一下验证和回滚方案。', '-ReadMatch') -ExitCode 1
+    $unknownMatch = Run-Hub @('route', '为实验团队编写植物拉丁学名排版规则。', '-ReadMatch') | ConvertFrom-Json
+    Assert-Test 'Terminal route and read returns no content if unknown or edited since the index' (
+        $staleMatch -match 'changed after indexing' -and $staleMatch -notmatch 'modified after routing' -and
+        $unknownMatch.status -ceq 'no-match' -and $null -eq $unknownMatch.content)
     $requests = @(
         @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
         @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
@@ -398,6 +404,10 @@ try {
         @{ jsonrpc = '2.0'; id = 8; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $oldRelease.selected.id; expectedSha256 = $oldRelease.selected.sha256 } } }
         @{ jsonrpc = '2.0'; id = 9; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '为实验团队编写植物拉丁学名排版规则。' } } }
         @{ jsonrpc = '2.0'; id = 10; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '发布检查' } } }
+        @{ jsonrpc = '2.0'; id = 11; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = $task; readMatched = $true } } }
+        @{ jsonrpc = '2.0'; id = 12; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '发布检查'; readMatched = $true } } }
+        @{ jsonrpc = '2.0'; id = 13; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '今晚做技术发布'; readMatched = $true } } }
+        @{ jsonrpc = '2.0'; id = 14; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = $task; readMatched = 'true' } } }
     ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
     $utf8 = New-Object Text.UTF8Encoding($false)
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -433,7 +443,7 @@ try {
     } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
-    $mcpHandshakeOk = $answers.Count -eq 11 -and
+    $mcpHandshakeOk = $answers.Count -eq 15 -and
         $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
         ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill,route_task' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
     if (-not $mcpHandshakeOk) {
@@ -456,10 +466,18 @@ try {
     Assert-Test 'Pinned MCP read blocks skill content edited since the routing decision' (
         $answers[8].result.isError -and $answers[8].result.content[0].text -match 'changed after indexing' -and
         $answers[8].result.content[0].text -notmatch 'modified after routing')
+    $routedRead = $answers[11].result.content[0].text | ConvertFrom-Json
+    $routedAmbiguous = $answers[12].result.content[0].text | ConvertFrom-Json
+    Assert-Test 'One MCP request reads only a uniquely routed and verified skill' (
+        $routedRead.selected.id -ceq $cliRoute.selected.id -and $routedRead.content.Contains('[DEMO-MEETING]') -and
+        -not $mcpRoute.PSObject.Properties['content'] -and $routedAmbiguous.status -ceq 'ambiguous' -and $null -eq $routedAmbiguous.content -and
+        $answers[13].result.isError -and $answers[13].result.content[0].text -match 'changed after indexing' -and
+        $answers[13].result.content[0].text -notmatch 'modified after routing' -and
+        $answers[14].result.isError -and $answers[14].result.content[0].text -match 'boolean')
     $evidenceLines = @(Get-Content -LiteralPath $evidencePath -Encoding utf8)
     $evidence = @($evidenceLines | ForEach-Object { ConvertFrom-Json -InputObject $_ })
     Assert-Test 'Evidence distinguishes tool startup, fallback search, unpinned and pinned reads, and failed reads' (
-        ($evidence.event -join ',') -ceq 'start,initialize,search_skills,read_skill,search_skills,read_skill,route_task,read_skill,read_skill,route_task,route_task' -and
+        ($evidence[0..10].event -join ',') -ceq 'start,initialize,search_skills,read_skill,search_skills,read_skill,route_task,read_skill,read_skill,route_task,route_task' -and
         $evidence[0].schema -ceq 'skill-hub.mcp-evidence.v1' -and $evidence[2].candidateCount -eq 1 -and $null -eq $evidence[3].sha256 -and
         $evidence[6].outcome -ceq 'matched' -and $evidence[6].candidates[0].id -ceq $evidence[7].id -and
         $evidence[6].candidates[0].sha256 -ceq $evidence[7].sha256 -and $evidence[8].outcome -ceq 'error' -and $null -eq $evidence[8].id)
@@ -499,6 +517,13 @@ try {
     $invalidAmbiguity = Run-Hub -Arguments @('evidence-check', $checkFile, 'ambiguous') -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Evidence accepts a routed fallback and real ambiguity but rejects inconsistent candidates' (
         $fallbackVerified.ok -and $ambiguousVerified.ok -and $invalidAmbiguity.result -ceq 'unexpected-route-candidates')
+    Write-Text $checkFile ($evidenceLines[0, 1, 11, 12] -join "`n")
+    $combinedProof = Run-Hub @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) | ConvertFrom-Json
+    Assert-Test 'A combined request preserves routing and read evidence without storing the returned content' (
+        $combinedProof.ok -and $combinedProof.routeCalls -eq 1 -and $combinedProof.successfulReads -eq 1 -and
+        $evidence[12].via -ceq 'route_task' -and $evidence[13].outcome -ceq 'ambiguous' -and
+        $evidence[14].outcome -ceq 'matched' -and $evidence[15].outcome -ceq 'error' -and $evidence[16].outcome -ceq 'error' -and
+        $publicFields -notmatch '\[DEMO-')
     Write-Host "Passed $checks release checks."
 } finally {
     if (Test-Path -LiteralPath $work -PathType Container) {

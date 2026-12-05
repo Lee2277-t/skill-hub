@@ -106,7 +106,7 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 |---|---|
 | `index` | 扫描技能库，生成 `index.json` |
 | `find <关键词...>` | 检索技能与知识库，按相关度排序 |
-| `route <完整任务>` | 按配置的任务短语和排除词给出唯一命中、歧义或无匹配 |
+| `route <完整任务> [-ReadMatch]` | 按任务匹配技能，可在唯一命中时校验并返回正文 |
 | `read <技能 ID> -ExpectedSha256 <哈希>` | 对照路由返回的哈希读取索引内的技能正文 |
 | `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
 | `route-review <用例文件> -ProposedRoutes <规则文件>` | 比较新旧规则，拦截未经确认的误选、歧义和排除失效 |
@@ -183,9 +183,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文及全角英文。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
 
-配置了规则的 MCP 会公开 `route_task`。唯一命中后，把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。读取时会重新核对正文；文件在检索后被改动时，重建索引并复验路由。项目安装会把路由入口写入启动说明。随包的 10 个例子涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
+配置了规则的 MCP 会公开 `route_task`。传入 `readMatched: true` 时，唯一命中会在同一次调用中校验 SHA-256，并在 `content` 返回正文。歧义或无匹配时，`content` 为 `null`。省略这个参数仍可只查看路由，随后把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。文件在索引后被改动时，读取会失败，重建索引后可复验。随包的 10 个用例涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
 
-没有配 MCP 时，终端可执行 `read '<selected.id>' -ExpectedSha256 '<selected.sha256>'`。使用和路由命令相同的 `-Root` 与 `-Hub`。已经安装过项目规则的用户可重新运行 `install -Project` 更新引导。
+终端可在 `route` 加 `-ReadMatch` 完成同样的操作。需要从歧义候选里选择时，用 `read '<id>' -ExpectedSha256 '<sha256>'`，并使用和路由命令相同的 `-Root` 与 `-Hub`。已经安装过项目规则的用户可重新运行 `install -Project` 更新引导。
 
 ### 规则变更审查
 
@@ -246,6 +246,8 @@ pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 9
 ```
 
 文件只含调用结果和技能标识，省略用户任务、检索词、技能正文和异常原文。用项目自己的技能时，发布记录前确认目录名可公开。原生技能调用需从客户端的工具记录核验；最终回复是否采用技能需单独核对。
+
+`readMatched: true` 在证据中依次记录路由和校验读取两个阶段，读取事件带 `via: "route_task"`。现有 `evidence-check` 可直接核对这类记录。
 
 ## 验证
 

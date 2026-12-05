@@ -36,6 +36,7 @@ param(
     [string]$FromIndex = '',
     [switch]$Launch,
     [string]$Routes = '',
+    [switch]$ReadMatch,
     [string]$ProposedRoutes = '',
     [string]$Cases = '',
     [string]$ExpectedSha256 = '',
@@ -56,7 +57,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.7.0'
+$script:Version = '1.8.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -751,11 +752,11 @@ function Get-RouterInstructions {
 
 在会议、文档、发布、排错、设计等可复用任务中，**把完整用户任务送进路由，然后再读取技能**。这个步骤先于关键词搜索和客户端原生技能发现。
 
-- 有 MCP 时先调用 route_task。唯一命中时，把 selected.id 和 selected.sha256 传给 read_skill 的 id 和 expectedSha256。
-- 有终端时按以下顺序执行。替换完整任务、技能 ID 和哈希。唯一命中时用同一次路由返回的 ID 和哈希。用单引号包住字面值，值中的单引号要加倍。
+- 有 MCP 时先调用 route_task，并设置 readMatched 为 true。唯一命中时直接使用已校验的 content。工具不支持该参数时，把 selected.id 和 selected.sha256 传给 read_skill。
+- 有终端时先执行路由命令。唯一命中时直接使用已校验的 content；需要消歧时，才用下面的读取命令。用单引号包住字面值，值中的单引号要加倍。
 
 ``````powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '完整任务' -Root $rootArgument -Hub $hubArgument -Routes $routesArgument -Json
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '完整任务' -Root $rootArgument -Hub $hubArgument -Routes $routesArgument -ReadMatch -Json
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument read '技能 ID' -ExpectedSha256 'SHA-256' -Root $rootArgument -Hub $hubArgument
 ``````
 
@@ -1828,6 +1829,14 @@ function Read-IndexedSkill {
     return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)
 }
 
+function Add-RouteMatchContent {
+    param($Index, $Decision)
+    $content = if ($Decision.status -ceq 'matched') {
+        Read-IndexedSkill -Index $Index -Id $Decision.selected.id -ExpectedSha256 $Decision.selected.sha256
+    } else { $null }
+    $Decision | Add-Member -NotePropertyName content -NotePropertyValue $content
+}
+
 function Invoke-SkillMcp {
     param([IO.StreamWriter]$EvidenceWriter)
 
@@ -1850,13 +1859,13 @@ function Invoke-SkillMcp {
     )
     if ($script:RoutesPath) {
         $mcpTools += @{
-            name = 'route_task'; description = 'Resolve a full task prompt using configured inclusion and exclusion phrases. When matched, pass selected.id and selected.sha256 to read_skill. Check candidates when ambiguous.'
-            inputSchema = @{ type = 'object'; properties = @{ task = @{ type = 'string'; minLength = 1; maxLength = 4096 } }; required = @('task'); additionalProperties = $false }
+            name = 'route_task'; description = 'Resolve the full task with project rules. Set readMatched to true to return the verified skill content on a unique match. Check candidates when ambiguous.'
+            inputSchema = @{ type = 'object'; properties = @{ task = @{ type = 'string'; minLength = 1; maxLength = 4096 }; readMatched = @{ type = 'boolean' } }; required = @('task'); additionalProperties = $false }
             annotations = $readOnly
         }
     }
     $instructions = if ($script:RoutesPath) {
-        'Before reusable work call route_task with the complete user task, before search or native discovery. On a unique match pass selected.id and selected.sha256 to read_skill. If ambiguous use only the returned candidates and their digests. Exclude all returned excluded IDs from fallback discovery. If no skill applies, complete the task normally.'
+        'Before reusable work call route_task with the complete user task and readMatched=true, before search or native discovery. On a unique match use the verified content. If content was not requested pass selected.id and selected.sha256 to read_skill. If ambiguous use only the returned candidates and their digests. Exclude all returned excluded IDs from fallback discovery. If no skill applies, complete the task normally.'
     } else {
         'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, read_skill for the chosen ID, then apply the skill. Continue normally when no skill matches.'
     }
@@ -1872,6 +1881,7 @@ function Invoke-SkillMcp {
         if ($null -eq $message.id) { continue }
         $response.id = $message.id
         $evidenceEntry = $null
+        $readEvidence = $null
         switch ($message.method) {
             'initialize' {
                 $protocol = if ($message.params.protocolVersion -in @('2024-11-05', '2025-03-26', '2025-06-18', '2025-11-25')) { $message.params.protocolVersion } else { '2025-11-25' }
@@ -1914,20 +1924,34 @@ function Invoke-SkillMcp {
                         }
                         'route_task' {
                             if ($arguments.task -isnot [string]) { throw 'Provide a task string.' }
+                            if ($arguments.PSObject.Properties['readMatched'] -and $arguments.readMatched -isnot [bool]) {
+                                throw 'readMatched must be a boolean.'
+                            }
                             $decision = Get-RouteDecision $arguments.task @(Read-RouteRules $index)
-                            $body = ConvertTo-Json -InputObject $decision -Depth 8 -Compress
                             if ($EvidenceWriter) {
                                 $evidenceEntry = @{ event = 'route_task'; outcome = $decision.status; candidates = @(
                                     $decision.candidates | ForEach-Object { @{ id = $_.id; sha256 = $_.sha256 } }
                                 ) }
                             }
+                            if ($arguments.readMatched) {
+                                if ($EvidenceWriter -and $decision.status -ceq 'matched') {
+                                    $readEvidence = @{ event = 'read_skill'; outcome = 'error'; via = 'route_task' }
+                                }
+                                Add-RouteMatchContent -Index $index -Decision $decision
+                                if ($readEvidence) {
+                                    $readEvidence.outcome = 'ok'
+                                    $readEvidence.id = $decision.selected.id
+                                    $readEvidence.sha256 = $decision.selected.sha256
+                                }
+                            }
+                            $body = ConvertTo-Json -InputObject $decision -Depth 8 -Compress
                         }
                         default { throw '未知工具。' }
                     }
                     $response.result = @{ content = @(@{ type = 'text'; text = $body }) }
                 } catch {
                     $response.result = @{ isError = $true; content = @(@{ type = 'text'; text = $_.Exception.Message }) }
-                    if ($message.params.name -in @('search_skills', 'route_task', 'read_skill')) {
+                    if (-not $readEvidence -and $message.params.name -in @('search_skills', 'route_task', 'read_skill')) {
                         $evidenceEntry = @{ event = $message.params.name; outcome = 'error' }
                     }
                 }
@@ -1936,6 +1960,7 @@ function Invoke-SkillMcp {
         }
         if ($EvidenceWriter -and $evidenceEntry) {
             $EvidenceWriter.WriteLine((ConvertTo-Json -InputObject $evidenceEntry -Depth 5 -Compress))
+            if ($readEvidence) { $EvidenceWriter.WriteLine((ConvertTo-Json -InputObject $readEvidence -Depth 5 -Compress)) }
         }
         [Console]::WriteLine((ConvertTo-Json -InputObject $response -Depth 12 -Compress))
     }
@@ -2001,7 +2026,7 @@ skill-hub v$script:Version
 
   skill-hub.ps1 index            扫描技能库，生成 index.json
   skill-hub.ps1 find <关键词>     检索技能与知识库
-  skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-Json]  判定技能路由
+  skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-ReadMatch]  判定技能路由，可同时读取唯一命中
   skill-hub.ps1 read <技能 ID> -ExpectedSha256 <哈希>  核对并读取索引内的技能
   skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
   skill-hub.ps1 route-review <用例文件> -ProposedRoutes <规则文件> [-Routes <当前规则>] [-Json]  检查规则变更影响
@@ -2033,7 +2058,12 @@ skill-hub v$script:Version
 switch ($Command.ToLower()) {
     'index' { Invoke-Index }
     'find' { Invoke-Find }
-    'route' { Get-RouteDecision ($Query -join ' ') @(Read-RouteRules (Get-RouteIndex)) | ConvertTo-Json -Depth 8 }
+    'route' {
+        $routeIndex = Get-RouteIndex
+        $decision = Get-RouteDecision ($Query -join ' ') @(Read-RouteRules $routeIndex)
+        if ($ReadMatch) { Add-RouteMatchContent -Index $routeIndex -Decision $decision }
+        ConvertTo-Json -InputObject $decision -Depth 8
+    }
     'read' {
         if (@($Query).Count -ne 1 -or $ExpectedSha256 -notmatch '\A[a-f0-9]{64}\z') { throw 'Provide one skill ID and -ExpectedSha256.' }
         Read-IndexedSkill -Index (Get-RouteIndex) -Id $Query[0] -ExpectedSha256 $ExpectedSha256
