@@ -37,6 +37,7 @@ param(
     [switch]$Launch,
     [string]$Routes = '',
     [string]$ProposedRoutes = '',
+    [string]$Cases = '',
     [string]$ExpectedSha256 = '',
     [string]$Evidence = '',
     [switch]$Prune,
@@ -55,7 +56,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.5.0'
+$script:Version = '1.6.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -507,13 +508,37 @@ function Get-RouteDecision {
     }
 }
 
-function Get-RouteIndex {
-    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw 'Run index before routing.' }
-    $idx = Read-IndexSnapshot
-    if (-not $idx.root -or [IO.Path]::GetFullPath($idx.root).TrimEnd('\') -ine $Root.TrimEnd('\')) {
-        throw 'The index belongs to a different skill root. Select the correct -Root or rebuild the index.'
+function Get-ConfiguredIndex {
+    $check = [pscustomobject]@{ status = 'missing'; path = $script:IndexPath; expectedRoot = $Root; indexedRoot = $null; error = $null }
+    $snapshot = [pscustomobject]@{ check = $check; data = $null }
+    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) {
+        $check.error = 'Run index to create the configured index.'
+        return $snapshot
     }
-    return $idx
+    try {
+        $idx = Read-IndexSnapshot
+        if ($idx.root -isnot [string] -or -not [IO.Path]::IsPathRooted($idx.root) -or $idx.skills -isnot [array]) {
+            throw 'The index must contain an absolute root and a skills array.'
+        }
+        $check.indexedRoot = [IO.Path]::GetFullPath($idx.root).TrimEnd('\')
+        if ($check.indexedRoot -ine $Root.TrimEnd('\')) {
+            $check.status = 'root-mismatch'
+            $check.error = 'The index belongs to a different skill root. Select the correct -Root or rebuild the index.'
+        } else {
+            $check.status = 'ready'
+            $snapshot.data = $idx
+        }
+    } catch {
+        $check.status = 'invalid'
+        $check.error = $_.Exception.Message
+    }
+    return $snapshot
+}
+
+function Get-RouteIndex {
+    $snapshot = Get-ConfiguredIndex
+    if ($snapshot.check.status -cne 'ready') { throw $snapshot.check.error }
+    return $snapshot.data
 }
 
 function Read-RouteCases {
@@ -1034,8 +1059,10 @@ function Get-ProjectLaunchReport {
         action = $null
         error = $null
         routing = [pscustomobject]@{ status = 'disabled'; ruleCount = 0; issues = @() }
+        caseCheck = $null
     }
-    if ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
+    if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
+    elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
         try {
             $rules = @(Read-RouteRules $Index)
             $report.routing.ruleCount = $rules.Count
@@ -1049,12 +1076,30 @@ function Get-ProjectLaunchReport {
             $report.routing.issues = @([pscustomobject]@{ id = $null; error = $_.Exception.Message })
         }
     }
+    if ($Cases) {
+        $report.caseCheck = [pscustomobject]@{
+            status = 'routes-unavailable'; passed = 0; failed = 0; failures = @(); error = $null
+        }
+        if ($report.routing.status -in @('ready', 'unreadable-skills')) {
+            try {
+                $checked = Invoke-RouteCheck @(Read-RouteCases $Cases) $rules
+                $report.caseCheck.status = if ($checked.ok) { 'passed' } else { 'failed' }
+                $report.caseCheck.passed = $checked.passed
+                $report.caseCheck.failed = $checked.failed
+                $report.caseCheck.failures = @($checked.cases | Where-Object { -not $_.ok })
+            } catch {
+                $report.caseCheck.status = 'invalid-cases'
+                $report.caseCheck.error = $_.Exception.Message
+            }
+        }
+    }
     try {
         $report.path = Get-EffectiveInstructionPath $report.path
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
         $report.status = $plan.status
-        if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready')) {
+        if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready') -and
+            (-not $Cases -or $report.caseCheck.status -ceq 'passed')) {
             if ($DryRun) { $report.action = 'planned' }
             else {
                 Write-InstructionBlock -FilePath $report.path -Label '项目启动规则' -Plan $plan -Quiet
@@ -1068,14 +1113,25 @@ function Get-ProjectLaunchReport {
 
 function Invoke-ProjectDoctor {
     if ($Launch -and ($Query -join ' ').Trim()) { throw '-Launch checks the whole project. Omit the skill filter.' }
-    if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
-    $index = if ($FromIndex -or $Launch) { Get-RouteIndex } else { Read-IndexSnapshot }
+    $indexCheck = $null
+    if ($Launch) {
+        $snapshot = Get-ConfiguredIndex
+        $indexCheck = $snapshot.check
+        $index = $snapshot.data
+    } else {
+        if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
+        $index = if ($FromIndex) { Get-RouteIndex } else { Read-IndexSnapshot }
+    }
     $destination = Get-ProjectSkillDirectory -ProjectPath $Project
-    $links = @(Get-ProjectSkillLinks -Index $index -Destination $destination)
+    $links = @(if ($index) { Get-ProjectSkillLinks -Index $index -Destination $destination })
     $filter = ($Query -join ' ').Trim()
     if ($filter) { $links = @($links | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
-    if ($FromIndex) { Set-ProjectRelocationPlan -Links $links -PreviousIndexPath $FromIndex }
-    if ($Fix) {
+    if ($index -and $FromIndex) { Set-ProjectRelocationPlan -Links $links -PreviousIndexPath $FromIndex }
+    $launchReport = if ($Launch) {
+        Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
+    }
+    $casesFailed = $Cases -and $launchReport.caseCheck.status -cne 'passed'
+    if ($index -and $Fix -and -not $casesFailed) {
         if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
         Connect-ProjectSkillLinks -Links $links -Destination $destination
     }
@@ -1083,23 +1139,34 @@ function Invoke-ProjectDoctor {
     $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict','relocatable'))
     $launchFailure = $false
     if ($Launch) {
-        $report.launch = Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
-        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready'))
+        $report.index = $indexCheck
+        $report.launch = $launchReport
+        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready') -or $casesFailed)
         $report.ready = (-not $launchFailure -and -not $projectErrors.Count -and
             -not @($links | Where-Object status -in @('duplicate-source', 'invalid-name')).Count)
     }
     if ($Json) {
-        ConvertTo-Json -InputObject ([pscustomobject]$report) -Depth 7
+        ConvertTo-Json -InputObject ([pscustomobject]$report) -Depth 10
     } else {
         Write-H '项目技能联接'
         Write-ProjectSkillLinks -Links $links
         if ($Launch) {
             Write-H '新会话启动入口'
+            Write-Host "  [索引 $($report.index.status)] $($report.index.path)"
+            if ($report.index.error) { Write-Bad $report.index.error }
             Write-Host "  [$($report.launch.status)] $($report.launch.path)"
             if ($report.launch.action) { Write-Dim $report.launch.action }
             if ($report.launch.error) { Write-Bad $report.launch.error }
             Write-Host "  [路由 $($report.launch.routing.status)] $($report.launch.routing.ruleCount)"
             foreach ($issue in $report.launch.routing.issues) { Write-Bad "$($issue.id) $($issue.error)" }
+            if ($Cases) {
+                $test = $report.launch.caseCheck
+                Write-Host "  [用例 $($test.status)] $($test.passed) 通过 · $($test.failed) 失败"
+                if ($test.error) { Write-Bad $test.error }
+                foreach ($failure in $test.failures) {
+                    Write-Bad "$($failure.name) expected $($failure.expectedStatus) [$($failure.expectedIds -join ', ')], got $($failure.decision.status) [$($failure.decision.candidates.id -join ', ')]"
+                }
+            }
         }
     }
     if ($links.action -contains 'failed' -or ($Launch -and $Fix -and -not $DryRun -and $launchFailure) -or
@@ -1886,19 +1953,36 @@ function Test-McpEvidence {
     $routes = @($events | Where-Object event -CEQ 'route_task')
     $reads = @($events | Where-Object { $_.event -ceq 'read_skill' -and $_.outcome -ceq 'ok' })
     $outcome = $null
-    if ($routes.Count -eq 1) { $outcome = $routes[0].outcome }
+    $routeOffset = -1
+    $candidates = @()
+    if ($routes.Count -eq 1) {
+        $outcome = $routes[0].outcome
+        $routeOffset = [Array]::IndexOf($events, $routes[0])
+        $candidates = $routes[0].candidates
+    }
 
     $result = if ($events.Count -lt 2 -or $events[1].event -cne 'initialize') { 'not-initialized' }
+    elseif (@($events | Where-Object event -CEQ 'start').Count -ne 1 -or
+        @($events | Where-Object event -CEQ 'initialize').Count -ne 1) { 'multiple-sessions' }
     elseif ($routes.Count -eq 0) { 'not-routed' }
     elseif ($routes.Count -gt 1) { 'multiple-route-calls' }
+    elseif (@($events | Where-Object { $_.event -ceq 'search_skills' -and [Array]::IndexOf($events, $_) -lt $routeOffset }).Count) {
+        'search-before-route'
+    }
     elseif ($outcome -cne $Status) { 'unexpected-route-outcome' }
+    elseif ($candidates -isnot [array] -or ($Status -ceq 'no-match' -and $candidates.Count) -or
+        ($Status -ceq 'ambiguous' -and $candidates.Count -lt 2) -or
+        @($candidates | Where-Object {
+            $_.id -isnot [string] -or -not $_.id.Trim() -or $_.sha256 -isnot [string] -or $_.sha256 -notmatch '\A[a-f0-9]{64}\z'
+        }).Count -or
+        @($candidates.id | Where-Object { $_ } | Select-Object -Unique).Count -ne $candidates.Count) {
+        'unexpected-route-candidates'
+    }
     elseif ($Status -cne 'matched') {
         if ($reads.Count) { 'unexpected-read' } else { 'verified' }
     } else {
-        $candidates = @($routes[0].candidates)
         $candidate = $candidates[0]
-        $routeOffset = [Array]::IndexOf($events, $routes[0])
-        if ($candidates.Count -ne 1 -or $candidate.id -cne $Id -or $candidate.sha256 -notmatch '\A[a-f0-9]{64}\z') {
+        if ($candidates.Count -ne 1 -or $candidate.id -cne $Id) {
             'unexpected-route-candidate'
         } elseif (-not $reads.Count) { 'missing-read' }
         elseif (@($reads | Where-Object {
@@ -1924,7 +2008,7 @@ skill-hub v$script:Version
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
-  skill-hub.ps1 doctor -Project <目录> -Launch [-Fix] [-Check]  检查生效规则和路由入口
+  skill-hub.ps1 doctor -Project <目录> -Launch [-Cases <用例文件>] [-Fix] [-Check]  检查生效规则、路由入口和任务用例
   skill-hub.ps1 doctor -Project <目录> -FromIndex <旧索引> [-Fix] [-DryRun]  核对并迁移旧联接
   skill-hub.ps1 doctor -Fix [-DryRun]  修复索引并归档旧备份
   skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
@@ -1988,6 +2072,7 @@ switch ($Command.ToLower()) {
     'sync' { Invoke-Sync }
     'doctor' {
         if (($FromIndex -or $Launch) -and -not $Project) { throw '-FromIndex and -Launch require -Project.' }
+        if ($Cases -and -not $Launch) { throw '-Cases requires -Project and -Launch.' }
         if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
     }
     'rollback' { Invoke-Rollback }

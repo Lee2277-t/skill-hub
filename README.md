@@ -55,11 +55,14 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 .\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -Check -Json
 .\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -Fix -DryRun -Json
 .\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -Fix -Check
+.\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -Cases examples/routing-cases.demo.json -Check -Json
 ```
 
 `-Launch` 检查指定项目目录下实际选用的 `AGENTS.override.md` 或 `AGENTS.md`，区分缺少标记块、安装路径或配置已变更、以及格式无法安全处理。如果配置了路由，也验证规则中的每个技能能否按索引的 SHA-256 读取。`-Check` 在项目就绪时返回 `0`，否则返回 `1`。该报告可用于升级后的 CI，也可以在模型服务离线时运行。
 
 `-Fix` 可刷新有效启动文件中的 Skill Hub 标记块，保留团队文本、换行、UTF-8 BOM 和此前版本的备份。路由无效、技能校验失败或标记已经损坏时，保留该启动文件，并在报告里给出原因。检查范围是所指定的项目目录、技能联接和当前 Skill Hub 配置。子目录覆盖、客户端配置和模型有没有实际调用工具，按下方真实新会话流程单独验收。
+
+JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `ready`。无法使用索引时，项目体检保留可解析的报告，暂不修复联接或启动文件。用 `-Cases` 加入和 `route-check` 相同的用例文件，就能在一份报告里检查同一份索引、启动说明、技能校验和任务预期。失败用例会列出预期和实际的候选技能。启用 `-Cases` 后，失败或不可运行的用例会拦住当次 `-Fix`，待用例通过后再写入变更。
 
 ### 换目录升级已有项目
 
@@ -221,7 +224,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 只在测试项目中给 MCP 的 `args` 增加 `"-Evidence", 'C:\path\to\fresh-case.jsonl'`。每次启动用一个新的文件名，目录需要已存在。CLI 会拒绝覆盖已有文件。这份 JSONL 依次记录服务启动、客户端握手、关键词搜索的结果数、路由状态与候选、成功或失败的技能读取。路由成功后可核对读取事件的技能 ID 与 SHA-256 是否来自前面的候选。
 
-每份记录只跑一个任务，可以这样核验。命令返回 JSON，验收未通过时退出码为 `1`。会议用例要求先路由，再按候选的哈希读取。歧义和无匹配用例要求完成路由且没有成功读取 MCP 技能。
+每份记录只用于一个服务会话和一个任务，可以这样核验。命令返回 JSON，验收未通过时退出码为 `1`。关键词搜索必须在路由之后。会议用例还要求按候选的哈希读取。歧义和无匹配用例要求候选数量符合结果，且没有成功读取 MCP 技能。
 
 ```powershell
 .\skill-hub.ps1 evidence-check 'C:\path\to\meeting.jsonl' matched '协作\meeting-actions'

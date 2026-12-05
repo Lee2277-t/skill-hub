@@ -140,6 +140,18 @@ try {
     $launchOverride = Join-Path $launchProject 'AGENTS.override.md'
     $baseHash = (Get-FileHash -LiteralPath $launchBase).Hash
     $launchArgs = @('doctor', '-Project', $launchProject, '-Launch', '-Json')
+    $badHub = Join-Path $work 'invalid index fixture'
+    $absentIndex = Run-Hub -Arguments ($launchArgs + @('-Hub', $badHub, '-Fix', '-Check')) -ExitCode 1 | ConvertFrom-Json
+    $badIndexPath = Join-Path $badHub 'index.json'
+    Write-Text $badIndexPath '{missing brace'
+    $badIndexHash = (Get-FileHash -LiteralPath $badIndexPath).Hash
+    $corruptIndex = Run-Hub -Arguments ($launchArgs + @('-Hub', $badHub, '-Fix')) -ExitCode 1 | ConvertFrom-Json
+    $wrongRoot = Run-Hub -Arguments ($launchArgs + @('-Root', (Join-Path $work 'another library'), '-Check')) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Launch outputs structured index failures and leaves corrupt snapshots and launch files intact' (
+        $absentIndex.index.status -eq 'missing' -and -not $absentIndex.ready -and $absentIndex.launch.routing.status -eq 'index-unavailable' -and
+        $corruptIndex.index.status -eq 'invalid' -and -not $corruptIndex.launch.action -and
+        $wrongRoot.index.status -eq 'root-mismatch' -and $wrongRoot.index.expectedRoot -ne $wrongRoot.index.indexedRoot -and
+        $badIndexHash -ceq (Get-FileHash -LiteralPath $badIndexPath).Hash -and $baseHash -ceq (Get-FileHash -LiteralPath $launchBase).Hash)
     Write-Text $launchOverride "Team instructions`r`n"
     $launchHash = (Get-FileHash -LiteralPath $launchOverride).Hash
     $baseline = Run-Hub @('doctor', '-Project', $launchProject, '-Check', '-Json') | ConvertFrom-Json
@@ -175,6 +187,27 @@ try {
         $badRead.launch.routing.issues[0].id -ceq '协作\meeting-actions' -and
         $badRules.launch.routing.status -eq 'invalid-rules' -and -not $badRules.launch.action -and
         [IO.File]::ReadAllText($launchOverride) -ceq $cleanOverride)
+    $withCases = $launchArgs + @('-Cases', (Join-Path $work 'examples/routing-cases.demo.json'), '-Check')
+    $passingGate = Run-Hub $withCases | ConvertFrom-Json
+    $launchRoutes = Join-Path $work 'examples/routes.demo.json'
+    $originalRoutes = [IO.File]::ReadAllBytes($launchRoutes)
+    $changedRoutes = [IO.File]::ReadAllText($launchRoutes).Replace('"新闻稿"', '"新闻稿", "会后待办"')
+    Write-Text $launchRoutes $changedRoutes
+    $ordinaryGate = Run-Hub ($launchArgs + '-Check') | ConvertFrom-Json
+    $routingGate = Run-Hub -Arguments $withCases -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Integrated cases catch a behavior regression with the same launch file, paths, and readable skills' (
+        $passingGate.ready -and $passingGate.launch.caseCheck.passed -eq 10 -and $ordinaryGate.ready -and
+        -not $routingGate.ready -and $routingGate.launch.caseCheck.failed -eq 1 -and
+        $routingGate.launch.caseCheck.failures[0].name -eq 'continuous Chinese' -and
+        $routingGate.launch.caseCheck.failures[0].decision.status -eq 'ambiguous')
+    $launchMeetingLink = Join-Path $launchProject '.agents/skills/meeting-actions'
+    [IO.Directory]::Delete($launchMeetingLink, $false)
+    Write-Text $launchOverride 'Team-only replacement'
+    $heldRelease = Run-Hub -Arguments ($withCases + '-Fix') -ExitCode 1 | ConvertFrom-Json
+    [IO.File]::WriteAllBytes($launchRoutes, $originalRoutes)
+    Assert-Test 'A failing case gate holds both the missing link repair and the launch block change' (
+        $heldRelease.launch.caseCheck.status -eq 'failed' -and -not $heldRelease.journal -and
+        -not (Test-Path -LiteralPath $launchMeetingLink) -and [IO.File]::ReadAllText($launchOverride) -ceq 'Team-only replacement')
     $invalidGuide = $cleanOverride.Replace('<!-- SKILL-HUB:END -->', 'missing end marker')
     Write-Text $launchOverride $invalidGuide
     $blockedLaunch = Run-Hub -Arguments ($launchArgs + '-Fix') -ExitCode 1 | ConvertFrom-Json
@@ -339,6 +372,7 @@ try {
         @{ jsonrpc = '2.0'; id = 7; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $cliRoute.selected.id; expectedSha256 = $cliRoute.selected.sha256 } } }
         @{ jsonrpc = '2.0'; id = 8; method = 'tools/call'; params = @{ name = 'read_skill'; arguments = @{ id = $oldRelease.selected.id; expectedSha256 = $oldRelease.selected.sha256 } } }
         @{ jsonrpc = '2.0'; id = 9; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '为实验团队编写植物拉丁学名排版规则。' } } }
+        @{ jsonrpc = '2.0'; id = 10; method = 'tools/call'; params = @{ name = 'route_task'; arguments = @{ task = '发布检查' } } }
     ) | ForEach-Object { ConvertTo-Json -InputObject $_ -Depth 7 -Compress }
     $utf8 = New-Object Text.UTF8Encoding($false)
     $start = New-Object Diagnostics.ProcessStartInfo
@@ -374,7 +408,7 @@ try {
     } finally { $process.Dispose() }
     $match = $answers[2].result.content[0].text | ConvertFrom-Json
     $noMatch = $answers[4].result.content[0].text | ConvertFrom-Json
-    $mcpHandshakeOk = $answers.Count -eq 10 -and
+    $mcpHandshakeOk = $answers.Count -eq 11 -and
         $answers[0].id -eq 0 -and $answers[0].result.protocolVersion -eq '2025-11-25' -and
         ($answers[1].result.tools.name -join ',') -eq 'search_skills,read_skill,route_task' -and $answers[1].result.tools.annotations.readOnlyHint -notcontains $false
     if (-not $mcpHandshakeOk) {
@@ -400,7 +434,7 @@ try {
     $evidenceLines = @(Get-Content -LiteralPath $evidencePath -Encoding utf8)
     $evidence = @($evidenceLines | ForEach-Object { ConvertFrom-Json -InputObject $_ })
     Assert-Test 'Evidence distinguishes tool startup, fallback search, unpinned and pinned reads, and failed reads' (
-        ($evidence.event -join ',') -ceq 'start,initialize,search_skills,read_skill,search_skills,read_skill,route_task,read_skill,read_skill,route_task' -and
+        ($evidence.event -join ',') -ceq 'start,initialize,search_skills,read_skill,search_skills,read_skill,route_task,read_skill,read_skill,route_task,route_task' -and
         $evidence[0].schema -ceq 'skill-hub.mcp-evidence.v1' -and $evidence[2].candidateCount -eq 1 -and $null -eq $evidence[3].sha256 -and
         $evidence[6].outcome -ceq 'matched' -and $evidence[6].candidates[0].id -ceq $evidence[7].id -and
         $evidence[6].candidates[0].sha256 -ceq $evidence[7].sha256 -and $evidence[8].outcome -ceq 'error' -and $null -eq $evidence[8].id)
@@ -423,6 +457,23 @@ try {
     $earlyRead = Run-Hub -Arguments @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Evidence gate rejects client handshake without routing and an early unpinned read' (
         $onlyHandshake.result -ceq 'not-routed' -and $earlyRead.result -ceq 'unexpected-or-unpinned-read')
+    Write-Text $checkFile ($evidenceLines[0, 1, 2, 6, 7] -join "`n")
+    $earlySearch = Run-Hub -Arguments @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) -ExitCode 1 | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 6, 7, 0, 1] -join "`n")
+    $mixed = Run-Hub -Arguments @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Evidence requires routing before keywords and one server session per recording' (
+        $earlySearch.result -ceq 'search-before-route' -and $mixed.result -ceq 'multiple-sessions')
+    Write-Text $checkFile ($evidenceLines[0, 1, 9, 4] -join "`n")
+    $fallbackVerified = Run-Hub @('evidence-check', $checkFile, 'no-match') | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 10] -join "`n")
+    $ambiguousVerified = Run-Hub @('evidence-check', $checkFile, 'ambiguous') | ConvertFrom-Json
+    $incomplete = $evidenceLines[10] | ConvertFrom-Json
+    $incomplete.candidates = @($incomplete.candidates[0])
+    $duringReplay = ConvertTo-Json -InputObject $incomplete -Compress -Depth 5
+    Write-Text $checkFile ((@($evidenceLines[0, 1]) + $duringReplay) -join "`n")
+    $invalidAmbiguity = Run-Hub -Arguments @('evidence-check', $checkFile, 'ambiguous') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Evidence accepts a routed fallback and real ambiguity but rejects inconsistent candidates' (
+        $fallbackVerified.ok -and $ambiguousVerified.ok -and $invalidAmbiguity.result -ceq 'unexpected-route-candidates')
     Write-Host "Passed $checks release checks."
 } finally {
     if (Test-Path -LiteralPath $work -PathType Container) {
