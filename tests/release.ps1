@@ -419,6 +419,27 @@ try {
         $intact.ok -and $intact.fileCount -eq 3 -and
         ($lock.files.path -join ',') -ceq 'SKILL.md,references/中文 note.md,scripts/nested/check.ps1' -and
         $manifest -notmatch [regex]::Escape($work))
+    $beforeLocksConfig = [IO.File]::ReadAllBytes($configPath)
+    $lockedConfig = Get-Content -LiteralPath $configPath -Raw -Encoding utf8 | ConvertFrom-Json
+    $lockedConfig | Add-Member -NotePropertyName skillLocks -NotePropertyValue @{ '协作/meeting-actions' = $lockFile }
+    try {
+        Write-Text $configPath (ConvertTo-Json -InputObject $lockedConfig -Depth 8)
+        $lockedRead = Run-Hub @('route', $task, '-ReadMatch') | ConvertFrom-Json
+        Write-Text $helperFile 'Edited script body'
+        $driftedRead = Run-Hub -Arguments @('route', $task, '-ReadMatch') -ExitCode 1
+    } finally { [IO.File]::WriteAllBytes($configPath, $beforeLocksConfig) }
+    Assert-Test 'Configured resource locks guard the actual combined read and stop changed dependencies' (
+        $lockedRead.content.Contains('[DEMO-MEETING]') -and
+        $driftedRead -match 'resource lock verification failed' -and $driftedRead -notmatch '\[DEMO-MEETING\]')
+    $releaseLockFile = Join-Path $work 'different skill lock.json'
+    Write-Text $releaseLockFile (Run-Hub @('skill-lock', '发布/release-checklist'))
+    $lockedConfig.skillLocks['协作/meeting-actions'] = $releaseLockFile
+    try {
+        Write-Text $configPath (ConvertTo-Json -InputObject $lockedConfig -Depth 8)
+        $wrongSkillLock = Run-Hub -Arguments @('route', $task, '-ReadMatch') -ExitCode 1
+    } finally { [IO.File]::WriteAllBytes($configPath, $beforeLocksConfig) }
+    Assert-Test 'A read cannot satisfy one skill with another skill resource lock' (
+        $wrongSkillLock -match 'belongs to a different skill' -and $wrongSkillLock -notmatch '\[DEMO-MEETING\]')
     Write-Text $helperFile 'Edited script body'
     [IO.File]::Delete($referenceFile)
     Write-Text (Join-Path $meetingDirectory 'assets/new.txt') 'Added asset'

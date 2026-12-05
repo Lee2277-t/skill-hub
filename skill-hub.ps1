@@ -58,7 +58,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.12.0'
+$script:Version = '1.13.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -96,6 +96,16 @@ $script:RoutesPath = if ($Routes) {
     $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Routes)
 } elseif ($script:Config -and $script:Config.routes) {
     Expand-PathTemplate $script:Config.routes
+}
+$script:SkillLockPaths = @{}
+if ($null -ne $script:Config.skillLocks) {
+    if ($script:Config.skillLocks -isnot [pscustomobject]) { throw 'skillLocks must map skill IDs to lock file paths.' }
+    foreach ($property in $script:Config.skillLocks.PSObject.Properties) {
+        $id = $property.Name.Replace('/', '\')
+        if (-not $id.Trim() -or $property.Value -isnot [string] -or -not $property.Value.Trim() -or
+            $script:SkillLockPaths.ContainsKey($id)) { throw 'Invalid or duplicate skillLocks mapping.' }
+        $script:SkillLockPaths[$id] = Expand-PathTemplate $property.Value
+    }
 }
 if (-not $Root -or -not $script:Hub) { throw '技能库根目录或索引目录的路径变量没有设置。' }
 $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
@@ -1965,6 +1975,14 @@ function Read-IndexedSkill {
     param($Index, [string]$Id, [string]$ExpectedSha256)
 
     $file = (Get-IndexedSkillFile $Index $Id).FullName
+    if ($script:SkillLockPaths.ContainsKey($Id)) {
+        $lockFile = $script:SkillLockPaths[$Id]
+        if (-not $lockFile) { throw "The configured skill lock path could not be resolved: $Id" }
+        $lock = Test-SkillBundleLock -Index $Index -File $lockFile -ExpectedId $Id
+        if (-not $lock.ok) { throw "Skill resource lock verification failed: $Id. Review the skill-check result." }
+        if (-not $ExpectedSha256) { $ExpectedSha256 = $lock.entrySha256 }
+        elseif ($ExpectedSha256 -ine $lock.entrySha256) { throw "Skill lock and indexed entry hashes differ: $Id" }
+    }
     if (-not $ExpectedSha256) { return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) }
     $bytes = [IO.File]::ReadAllBytes($file)
     $hasher = [Security.Cryptography.SHA256]::Create()
@@ -2006,12 +2024,13 @@ function Get-SkillBundleSnapshot {
 }
 
 function Test-SkillBundleLock {
-    param($Index, [string]$File)
+    param($Index, [string]$File, [string]$ExpectedId)
 
     $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($File)
     $expected = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
     if ($expected.schema -cne 'skill-hub.skill-lock.v1' -or $expected.id -isnot [string] -or
         -not $expected.id.Trim() -or $expected.files -isnot [array]) { throw 'Expected a skill-hub.skill-lock.v1 document.' }
+    if ($ExpectedId -and $expected.id -cne $ExpectedId) { throw "The configured lock belongs to a different skill: $ExpectedId" }
     $old = [Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
     foreach ($saved in $expected.files) {
         if ($saved.path -isnot [string] -or -not $saved.path.Trim() -or $saved.path -match '\\|:|(?:^|/)\.{1,2}(?:/|$)|^/|/$|//' -or
@@ -2028,7 +2047,11 @@ function Test-SkillBundleLock {
         [void]$old.Remove($item.path)
     }
     foreach ($missing in $old.Keys) { [pscustomobject]@{ path = $missing; status = 'removed' } })
-    [pscustomobject]@{ ok = $changes.Count -eq 0; id = $actual.id; fileCount = $actual.files.Count; changes = $changes }
+    [pscustomobject]@{
+        ok = $changes.Count -eq 0; id = $actual.id; fileCount = $actual.files.Count
+        entrySha256 = ($actual.files | Where-Object path -CEQ 'SKILL.md').sha256
+        changes = $changes
+    }
 }
 
 function Add-RouteMatchContent {

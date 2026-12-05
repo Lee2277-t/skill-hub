@@ -1,5 +1,6 @@
 {
   "skillsRoot": "~/.skills",
   "hubDir": "~/.skill-hub",
+  "skillLocks": {},
   "knowledgeRoots": []
 }

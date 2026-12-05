@@ -229,6 +229,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 `skill-check` 输出新增、修改和删除的文件，发现变化时以退出码 `1` 结束。把清单传给 `doctor -Launch -SkillLock`，就能同时验收项目入口和资源；清单无效或资源已变时，保留待修复的项目文件。核验只读取文件并计算哈希。支持目录里遇到目录联接或符号链接时会给出错误，便于把资源范围保留在技能目录内。
 
+希望 CLI 和 MCP 在实际读取时也核验资源，可以在 `skill-hub.config.json` 配置清单。路径相对于脚本目录。
+
+```json
+{
+  "skillLocks": {
+    "协作/meeting-actions": "./meeting.skill-lock.json"
+  }
+}
+```
+
+这项配置会在读取该技能前验证资源。当清单属于另一个技能、文件有增删改、或入口哈希与索引不一致时，读取报错。配置了路由的项目可用 `doctor -Launch` 预检相同路径。
+
 ## 已知限制
 
 - `find` 按关键词匹配。需要在完整任务中识别同义词时，在规则文件中列出项目实际用的短语。
