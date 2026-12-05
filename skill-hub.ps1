@@ -444,6 +444,13 @@ function Invoke-Find {
     }
 }
 
+function ConvertTo-RoutePhrases {
+    param([string[]]$Phrases)
+    foreach ($phrase in $Phrases) {
+        [pscustomobject]@{ text = $phrase; normalized = $phrase.Trim().Normalize([Text.NormalizationForm]::FormKC) }
+    }
+}
+
 function Read-RouteRules {
     param($Index, [string]$Path = $script:RoutesPath)
     if (-not $Path) { throw 'Configure routes or provide -Routes.' }
@@ -472,14 +479,17 @@ function Read-RouteRules {
         foreach ($phrase in (@($rule.any) + @($vetoes))) {
             if ($phrase -isnot [string] -or $phrase.Trim().Length -lt 2) { throw "Route phrases must have at least two characters: $id" }
         }
-        [pscustomobject]@{ id = $id; skill = $skill[0]; any = $rule.any; exclude = $vetoes }
+        [pscustomobject]@{
+            id = $id; skill = $skill[0]; any = $rule.any; exclude = $vetoes
+            matchAny = @(ConvertTo-RoutePhrases $rule.any); matchExclude = @(ConvertTo-RoutePhrases $vetoes)
+        }
     }
 }
 
 function Find-RoutePhrases {
-    param([string]$Text, [string[]]$Phrases)
+    param([string]$Text, [object[]]$Phrases)
     foreach ($phrase in $Phrases) {
-        if ($Text.IndexOf($phrase.Trim().Normalize([Text.NormalizationForm]::FormKC), [StringComparison]::OrdinalIgnoreCase) -ge 0) { $phrase }
+        if ($Text.IndexOf($phrase.normalized, [StringComparison]::OrdinalIgnoreCase) -ge 0) { $phrase.text }
     }
 }
 
@@ -490,9 +500,9 @@ function Get-RouteDecision {
     $eligible = [Collections.Generic.List[object]]::new()
     $excluded = [Collections.Generic.List[object]]::new()
     foreach ($rule in $Rules) {
-        $terms = @(Find-RoutePhrases $text $rule.any)
+        $terms = @(Find-RoutePhrases $text $rule.matchAny)
         if (-not $terms.Count) { continue }
-        $vetoes = @(Find-RoutePhrases $text $rule.exclude)
+        $vetoes = @(Find-RoutePhrases $text $rule.matchExclude)
         if ($vetoes.Count) {
             $excluded.Add(@{ id = $rule.id; matched = $terms; excludedBy = $vetoes })
         } else {
@@ -578,25 +588,40 @@ function Invoke-RouteCheck {
 function Get-RouteCoverage {
     param([object[]]$Rules, $Checked)
 
-    $passing = @($Checked.cases | Where-Object ok)
+    $coverage = @{}
+    foreach ($rule in $Rules) {
+        $coverage[$rule.id] = @{
+            unique = [Collections.Generic.List[string]]::new()
+            ambiguous = [Collections.Generic.List[string]]::new()
+            vetoed = [Collections.Generic.List[object]]::new()
+            matchedTerms = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            vetoTerms = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        }
+    }
+    foreach ($case in ($Checked.cases | Where-Object ok)) {
+        $decision = $case.decision
+        if ($decision.status -ceq 'matched') {
+            $matched = $coverage[$decision.selected.id]
+            $matched.unique.Add($case.name)
+            $matched.matchedTerms.UnionWith([string[]]$decision.selected.matched)
+        } elseif ($decision.status -ceq 'ambiguous') {
+            foreach ($candidate in $decision.candidates) { $coverage[$candidate.id].ambiguous.Add($case.name) }
+        }
+        foreach ($veto in $decision.excluded) {
+            $excluded = $coverage[$veto.id]
+            $excluded.vetoed.Add([pscustomobject]@{ name = $case.name; terms = $veto.excludedBy })
+            $excluded.vetoTerms.UnionWith([string[]]$veto.excludedBy)
+        }
+    }
     $entries = @(foreach ($rule in $Rules) {
-        $unique = @($passing | Where-Object { $_.decision.selected.id -ceq $rule.id })
-        $ambiguous = @($passing | Where-Object {
-            $_.decision.status -ceq 'ambiguous' -and $rule.id -cin $_.decision.candidates.id
-        })
-        $matchedTerms = @($unique | ForEach-Object { $_.decision.selected.matched })
-        $vetoed = @(foreach ($case in $passing) {
-            $veto = $case.decision.excluded | Where-Object id -CEQ $rule.id
-            if ($veto) { [pscustomobject]@{ name = $case.name; terms = $veto.excludedBy } }
-        })
-        $vetoTerms = @($vetoed | ForEach-Object terms)
+        $result = $coverage[$rule.id]
         [pscustomobject]@{
             id = $rule.id
-            uniqueCases = @($unique | ForEach-Object name)
-            ambiguousCases = @($ambiguous | ForEach-Object name)
-            vetoCases = $vetoed
-            unverifiedTriggers = @($rule.any | Where-Object { $_ -cnotin $matchedTerms })
-            unverifiedExclusions = @($rule.exclude | Where-Object { $_ -and $_ -cnotin $vetoTerms })
+            uniqueCases = $result.unique.ToArray()
+            ambiguousCases = $result.ambiguous.ToArray()
+            vetoCases = $result.vetoed.ToArray()
+            unverifiedTriggers = @($rule.any | Where-Object { -not $result.matchedTerms.Contains($_) })
+            unverifiedExclusions = @($rule.exclude | Where-Object { $_ -and -not $result.vetoTerms.Contains($_) })
         }
     })
     $gaps = @($entries | Where-Object { -not $_.uniqueCases.Count -or $_.unverifiedTriggers.Count -or $_.unverifiedExclusions.Count })
@@ -625,11 +650,11 @@ function Invoke-RouteReview {
 
     $probes = [Collections.Generic.SortedSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($rule in ($Current + $Proposed)) {
-        foreach ($phrase in $rule.any) {
-            $trigger = $phrase.Trim().Normalize([Text.NormalizationForm]::FormKC)
+        foreach ($phrase in $rule.matchAny) {
+            $trigger = $phrase.normalized
             if ($trigger.Length -le 4096) { [void]$probes.Add($trigger) }
-            foreach ($veto in $rule.exclude) {
-                $probe = "$trigger $($veto.Trim().Normalize([Text.NormalizationForm]::FormKC))"
+            foreach ($veto in $rule.matchExclude) {
+                $probe = "$trigger $($veto.normalized)"
                 if ($probe.Length -le 4096) { [void]$probes.Add($probe) }
             }
         }
@@ -653,9 +678,10 @@ function Invoke-RouteReview {
     }
     foreach ($rule in $currentById.Values) { $rule.any })
 
+    $changedPhrases = @(ConvertTo-RoutePhrases $changedTriggers)
     $changes = @(foreach ($probe in $probes) {
         # An unchanged rule or an unmatched trigger cannot change the candidate set.
-        if (-not (Find-RoutePhrases $probe $changedTriggers)) { continue }
+        if (-not (Find-RoutePhrases $probe $changedPhrases)) { continue }
         $before = Get-RouteDecision $probe $Current
         $after = Get-RouteDecision $probe $Proposed
         $beforeIds = @($before.candidates | ForEach-Object { $_.id })
