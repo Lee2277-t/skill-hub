@@ -253,7 +253,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 
 ## 真实新会话验收
 
-已登录 Codex CLI 的 Windows 用户可以用 PowerShell 7 运行一次真实会议用例。这个脚本会先验证独立样例项目，再启动临时 Codex 会话。报告区分 MCP 握手、模型回合完成、按哈希读取，以及最终回复是否使用了样例技能。验收失败返回退出码 `1`。用 `-Case all` 复跑整套样例，或用 `-CodexExecutable` 指定本机 `codex.exe`。
+已登录 Codex CLI 的 Windows 用户可以用 PowerShell 7 运行一次真实会议用例。这个脚本会先验证独立样例项目，再启动临时 Codex 会话。报告区分 MCP 握手、模型回合完成、按哈希读取，以及最终回复是否使用了样例技能。验收失败返回退出码 `1`。用 `-Case all` 复跑整套样例，也可显式指定 `-CodexExecutable` 或 `-Model`。
 
 ```powershell
 pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
@@ -296,9 +296,9 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/release.ps1
 
 GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本。测试目录包含中文和空格，数据为合成样例，覆盖安装、检索、修复、部分失败和回滚。真实 Agent 的触发测试需要可用的客户端和模型服务，单独记录在发布验收报告中。
 
-GitHub Actions 还运行 v1.3.0 的跨版本验收。本地可用 `tests/upgrade.ps1 -PreviousScript 'C:\path\to\v1.3.0\skill-hub.ps1'` 复跑。它用指定旧脚本实际安装临时项目，再用当前版本验证迁移、启动说明和回滚。
+GitHub Actions 还会验收从公开版 v1.0.0 更新 Codex、DSH 启动文件，以及从 v1.3.0 迁移和回滚项目。用例先运行对应旧脚本安装，再用当前版本检查结果。
 
-维护者可以用 Python 在带 Git 历史的 Windows 克隆里生成候选包。脚本默认使用当前提交，也可用 `--revision` 选择指定提交。它会重复归档校验 ZIP 字节，从 ZIP 解压运行双 PowerShell 回归和跨版本升级，再写入 ZIP、SHA-256 和验收记录。已有内容不同的产物会保留，并提示选择另一个输出目录。
+维护者可以用 Python 在带 Git 历史的 Windows 克隆里生成候选包。脚本默认使用当前提交，也可用 `--revision` 选择指定提交；只有提交中的文件进入 ZIP。它会重复归档校验 ZIP 字节，从 ZIP 解压运行双 PowerShell 回归和跨版本升级，再写入 ZIP、SHA-256 和验收记录。已有内容不同的 ZIP 或校验值会在回归前报错，便于保留旧产物并另选输出目录。
 
 ```powershell
 python tools/package_candidate.py --output 'C:\path\to\candidate'

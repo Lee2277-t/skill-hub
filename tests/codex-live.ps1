@@ -3,6 +3,7 @@
 param(
     [ValidateSet('meeting', 'release', 'ambiguous', 'unrelated', 'all')][string]$Case = 'meeting',
     [ValidateRange(15, 300)][int]$TimeoutSeconds = 90,
+    [string]$Model,
     [string]$CodexExecutable = 'codex.exe'
 )
 
@@ -61,8 +62,10 @@ function Test-CodexCase {
         '-c', ('mcp_servers.skill_hub.command=' + (ConvertTo-Json -InputObject $engine -Compress)),
         '-c', ('mcp_servers.skill_hub.args=' + (ConvertTo-Json -InputObject $serverArgs -Compress)),
         '-c', 'mcp_servers.skill_hub.startup_timeout_sec=15',
-        '-c', 'model_reasoning_effort="low"', $Test.task
+        '-c', 'model_reasoning_effort="low"'
     )
+    if ($Model) { $arguments += @('-m', $Model) }
+    $arguments += $Test.task
     foreach ($argument in $arguments) { $start.ArgumentList.Add($argument) }
     $process = [Diagnostics.Process]::Start($start)
     try {

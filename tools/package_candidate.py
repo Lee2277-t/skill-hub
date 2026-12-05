@@ -19,6 +19,7 @@ SUITES = {
     "selftest": r"通过\s+(\d+)\s*·\s*失败\s+0",
     "release": r"Passed (\d+) release checks\.",
     "upgrade": r"Passed (\d+) upgrade checks\.",
+    "legacy": r"Passed (\d+) legacy checks\.",
 }
 
 
@@ -33,15 +34,15 @@ def decoder(raw):
         return raw.decode("gb18030", errors="replace")
 
 
-def verify_engine(engine, extracted, baseline, temp):
+def verify_engine(engine, extracted, baselines, temp):
     scratch = temp / engine
     scratch.mkdir()
     env = dict(os.environ, TEMP=str(scratch), TMP=str(scratch))
     runs = []
     for suite, pattern in SUITES.items():
         command = [engine, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(extracted / f"tests/{suite}.ps1")]
-        if suite == "upgrade":
-            command += ["-PreviousScript", str(baseline)]
+        if suite in baselines:
+            command += ["-PreviousScript", str(baselines[suite])]
         result = subprocess.run(command, cwd=extracted, env=env, capture_output=True, timeout=360)
         output = decoder(result.stdout + result.stderr)
         summary = re.search(pattern, output)
@@ -53,12 +54,16 @@ def verify_engine(engine, extracted, baseline, temp):
     return runs
 
 
-def publish_local(output, artifacts):
-    output.mkdir(parents=True, exist_ok=True)
+def check_existing_artifacts(output, artifacts):
     for name, content in artifacts.items():
         target = output / name
         if target.exists() and target.read_bytes() != content:
             raise FileExistsError(f"Existing artifact differs: {target}")
+
+
+def publish_local(output, artifacts):
+    output.mkdir(parents=True, exist_ok=True)
+    check_existing_artifacts(output, artifacts)
     with tempfile.TemporaryDirectory(prefix=".skill-hub-stage-", dir=output) as directory:
         stage = Path(directory)
         for name, content in artifacts.items():
@@ -81,7 +86,10 @@ def package(revision, output):
     if not match:
         raise ValueError("The selected commit has no supported Skill Hub version.")
     label = f"skill-hub-v{match.group(1)}"
-    baseline_commit = (REPO / "tests/upgrade-baseline.txt").read_text(encoding="ascii").strip()
+    baseline_commits = {
+        check: (REPO / f"tests/{check}-baseline.txt").read_text(encoding="ascii").strip()
+        for check in ("upgrade", "legacy")
+    }
 
     with tempfile.TemporaryDirectory(prefix="skill-hub-package-") as directory:
         temp = Path(directory)
@@ -93,6 +101,11 @@ def package(revision, output):
         if data != repeat.read_bytes():
             raise RuntimeError("Repeated archives differ.")
         digest = hashlib.sha256(data).hexdigest()
+        artifacts = {
+            archive.name: data,
+            archive.name + ".sha256": f"{digest}  {archive.name}\n".encode("ascii"),
+        }
+        check_existing_artifacts(output, artifacts)
         with zipfile.ZipFile(archive) as bundle:
             bundle.extractall(temp)
         extracted = temp / label
@@ -100,17 +113,17 @@ def package(revision, output):
             if (extracted / private).exists():
                 raise RuntimeError(f"Unexpected private entry in the source archive: {private}")
 
-        baseline = temp / "previous-skill-hub.ps1"
-        baseline.write_bytes(git("show", f"{baseline_commit}:skill-hub.ps1"))
+        baselines = {}
+        for check, parent in baseline_commits.items():
+            previous = temp / f"{check}-skill-hub.ps1"
+            previous.write_bytes(git("show", f"{parent}:skill-hub.ps1"))
+            baselines[check] = previous
         with ThreadPoolExecutor(max_workers=2) as pool:
-            batches = pool.map(lambda engine: verify_engine(engine, extracted, baseline, temp), ENGINES)
+            batches = pool.map(lambda engine: verify_engine(engine, extracted, baselines, temp), ENGINES)
             checks = [run for engine_runs in batches for run in engine_runs]
-        report = {"commit": commit, "upgradeBaseline": baseline_commit, "sha256": digest, "tests": checks}
-        publish_local(output, {
-            archive.name: data,
-            archive.name + ".sha256": f"{digest}  {archive.name}\n".encode("ascii"),
-            "release-verification.json": (json.dumps(report, indent=2) + "\n").encode("utf8"),
-        })
+        report = {"commit": commit, "baselines": baseline_commits, "sha256": digest, "tests": checks}
+        artifacts["release-verification.json"] = (json.dumps(report, indent=2) + "\n").encode("utf8")
+        publish_local(output, artifacts)
     return report
 
 

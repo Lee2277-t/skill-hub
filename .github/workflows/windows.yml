@@ -29,16 +29,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $engine -NoProfile -ExecutionPolicy Bypass -File tests/release.ps1
           exit $LASTEXITCODE
-      - name: Check the project upgrade from Skill Hub 1.3.0
+      - name: Verify legacy startup and existing project upgrades
         run: |
-          $baseline = Join-Path $env:RUNNER_TEMP 'skill-hub-v1.3-baseline'
-          $baselineCommit = (Get-Content -LiteralPath tests/upgrade-baseline.txt -Raw).Trim()
-          git archive --format=zip -o "$baseline.zip" $baselineCommit -- skill-hub.ps1
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Expand-Archive -LiteralPath "$baseline.zip" -DestinationPath $baseline
           $engine = (Get-Process -Id $PID).Path
-          & $engine -NoProfile -ExecutionPolicy Bypass -File tests/upgrade.ps1 -PreviousScript (Join-Path $baseline 'skill-hub.ps1')
-          exit $LASTEXITCODE
+          foreach ($suite in @('legacy', 'upgrade')) {
+            $baseline = Join-Path $env:RUNNER_TEMP "skill-hub-$suite"
+            $baselineCommit = (Get-Content -LiteralPath "tests/$suite-baseline.txt" -Raw).Trim()
+            git archive --format=zip -o "$baseline.zip" $baselineCommit -- skill-hub.ps1
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            Expand-Archive -LiteralPath "$baseline.zip" -DestinationPath $baseline
+            & $engine -NoProfile -ExecutionPolicy Bypass -File "tests/$suite.ps1" -PreviousScript (Join-Path $baseline 'skill-hub.ps1')
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
       - name: Validate the public example library
         run: |
           $engine = (Get-Process -Id $PID).Path
