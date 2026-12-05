@@ -33,6 +33,7 @@ param(
     [switch]$Check,
     [string]$Journal = '',
     [string]$Project = '',
+    [string]$FromIndex = '',
     [string]$Routes = '',
     [string]$ProposedRoutes = '',
     [string]$ExpectedSha256 = '',
@@ -53,7 +54,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.3.0'
+$script:Version = '1.4.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -208,8 +209,9 @@ function Get-CenterSkillFiles {
 }
 
 function Read-IndexSnapshot {
+    param([string]$Path = $script:IndexPath)
     $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
-    $stream = [IO.File]::Open($script:IndexPath, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
     $reader = New-Object IO.StreamReader($stream, [Text.Encoding]::UTF8)
     try { ConvertFrom-Json -InputObject ($reader.ReadToEnd()) }
     finally { $reader.Dispose() }
@@ -914,15 +916,80 @@ function Connect-ProjectSkillLinks {
     }
 }
 
+function Test-ProjectJunction {
+    param([string]$Path, [string]$Target)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    return ($item.LinkType -eq 'Junction' -and @($item.Target) -contains $Target)
+}
+
+function Set-ProjectRelocationPlan {
+    param([object[]]$Links, [string]$PreviousIndexPath)
+
+    $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PreviousIndexPath)
+    $previous = Read-IndexSnapshot $file
+    if (-not $previous.root -or -not [IO.Path]::IsPathRooted($previous.root) -or $previous.skills -isnot [array]) {
+        throw '旧索引需要包含绝对技能库根目录和技能列表。'
+    }
+    $prefix = [IO.Path]::GetFullPath($previous.root).TrimEnd('\') + '\'
+    $oldNames = $previous.skills | Group-Object name -AsHashTable -AsString
+    foreach ($link in ($Links | Where-Object status -in @('broken-link', 'conflict'))) {
+        if (-not $oldNames) { break }
+        $entries = @($oldNames[$link.name])
+        if ($entries.Count -ne 1 -or -not [IO.Path]::IsPathRooted([string]$entries[0].path)) { continue }
+        $oldSource = [IO.Path]::GetFullPath($entries[0].path)
+        if (($oldSource.TrimEnd('\') + '\').StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase) -and
+            (Test-ProjectJunction $link.path $oldSource)) {
+            $link.status = 'relocatable'
+        }
+    }
+}
+
+function Move-ProjectSkillLinks {
+    param([object[]]$Links, [string]$Destination)
+
+    $parent = Split-Path -Parent $Destination
+    foreach ($link in ($Links | Where-Object status -eq 'relocatable')) {
+        if ($DryRun) { $link.action = 'planned-move'; continue }
+        $slot = Join-Path $parent ".skill-hub-$([guid]::NewGuid().ToString('N'))"
+        $backup = "$slot.previous"
+        $staged = "$slot.next"
+        try {
+            Add-RepairJournalEntry @{
+                kind = 'project-relink'; path = $link.path; directory = $Destination
+                source = $link.source; previousSource = $link.actualSource; backup = $backup
+            }
+            [void](New-Item -ItemType Junction -Path $staged -Target $link.source -ErrorAction Stop)
+            if (-not (Test-ProjectJunction $link.path $link.actualSource)) { throw '当前联接已变更，请重新体检。' }
+            [IO.Directory]::Move($link.path, $backup)
+            try { [IO.Directory]::Move($staged, $link.path) }
+            catch {
+                if (-not (Get-Item -LiteralPath $link.path -Force -ErrorAction SilentlyContinue)) {
+                    [IO.Directory]::Move($backup, $link.path)
+                }
+                throw
+            }
+            $link.actualSource = $link.source
+            $link.status = 'linked'
+            $link.action = 'relocated'
+        } catch {
+            $link.action = 'failed'
+            $link.error = $_.Exception.Message
+        } finally {
+            if (Test-ProjectJunction $staged $link.source) { [IO.Directory]::Delete($staged, $false) }
+        }
+    }
+}
+
 function Write-ProjectSkillLinks {
     param([object[]]$Links)
 
     $labels = @{
         linked = '已连接'; missing = '缺少联接'; conflict = '同名位置已有其他文件或目录'; 'project-only' = '仅存在于项目'
         'source-missing' = '来源不可用'; 'duplicate-source' = '索引有多个同名来源'; 'invalid-name' = '名称不兼容'; 'broken-link' = '已有联接失效'
+        relocatable = '可迁移'
     }
     foreach ($item in $Links) {
-        $label = switch ($item.action) { 'planned' { '计划连接' }; 'failed' { '连接失败' }; default { $labels[$item.status] } }
+        $label = switch ($item.action) { 'planned' { '计划连接' }; 'planned-move' { '计划迁移' }; 'relocated' { '已迁移' }; 'failed' { '联接操作失败' }; default { $labels[$item.status] } }
         Write-Host "  [$label] $($item.name)"
         if ($item.status -ne 'linked' -and $item.path) { Write-Dim $item.path }
         if ($item.source -and ($item.action -or $item.status -ne 'linked')) { Write-Dim "索引来源：$($item.source)" }
@@ -934,19 +1001,23 @@ function Write-ProjectSkillLinks {
 
 function Invoke-ProjectDoctor {
     if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
-    $index = Read-IndexSnapshot
+    $index = if ($FromIndex) { Get-RouteIndex } else { Read-IndexSnapshot }
     $destination = Get-ProjectSkillDirectory -ProjectPath $Project
     $links = @(Get-ProjectSkillLinks -Index $index -Destination $destination)
     $filter = ($Query -join ' ').Trim()
     if ($filter) { $links = @($links | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
-    if ($Fix) { Connect-ProjectSkillLinks -Links $links -Destination $destination }
+    if ($FromIndex) { Set-ProjectRelocationPlan -Links $links -PreviousIndexPath $FromIndex }
+    if ($Fix) {
+        if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
+        Connect-ProjectSkillLinks -Links $links -Destination $destination
+    }
     if ($Json) {
         ConvertTo-Json -InputObject ([pscustomobject]@{ directory = $destination; links = $links; journal = $script:RepairJournal }) -Depth 5
     } else {
         Write-H '项目技能联接'
         Write-ProjectSkillLinks -Links $links
     }
-    $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict'))
+    $projectErrors = @($links | Where-Object status -in @('missing','source-missing','broken-link','conflict','relocatable'))
     if ($links.action -contains 'failed' -or ($Check -and $projectErrors.Count)) { exit 1 }
 }
 
@@ -1171,9 +1242,9 @@ function Invoke-Rollback {
             $status = 'skipped'
             $detail = '已恢复、未执行，或当前文件已变更。'
             try {
-                if ($Project -and $entry.kind -ne 'project-link') { throw '此日志包含非项目操作，请使用对应的回滚方式。' }
+                if ($Project -and $entry.kind -notin @('project-link', 'project-relink')) { throw '此日志包含非项目操作，请使用对应的回滚方式。' }
                 switch ($entry.kind) {
-                    'project-link' {
+                    { $_ -in @('project-link', 'project-relink') } {
                         if (-not $Project) { throw '请用 -Project 指定原来的项目目录。' }
                         $destination = Get-ProjectSkillDirectory -ProjectPath $Project
                         $name = Split-Path -Leaf $entry.path
@@ -1182,10 +1253,36 @@ function Invoke-Rollback {
                             throw '日志中的联接路径与项目不符。'
                         }
                         $item = Get-Item -LiteralPath $entry.path -Force -ErrorAction SilentlyContinue
-                        if (-not $item -or $item.LinkType -ne 'Junction' -or $entry.source -notin @($item.Target)) { break }
-                        if (-not $DryRun) { [IO.Directory]::Delete($item.FullName, $false) }
+                        $isNewLink = $item.LinkType -eq 'Junction' -and @($item.Target) -contains $entry.source
+                        if ($entry.kind -eq 'project-relink') {
+                            $parent = Split-Path -Parent $destination
+                            $backupPattern = '\A' + [regex]::Escape($parent + '\') + '\.skill-hub-[a-f0-9]{32}\.previous\z'
+                            if ($entry.backup -notmatch $backupPattern -or -not [IO.Path]::IsPathRooted([string]$entry.previousSource)) {
+                                throw '日志中的旧联接备份路径与项目不符。'
+                            }
+                            if (($item -and -not $isNewLink) -or -not (Test-ProjectJunction $entry.backup $entry.previousSource)) { break }
+                            if (-not $DryRun) {
+                                $parked = "$($entry.backup).rollback"
+                                if ($isNewLink) { [IO.Directory]::Move($entry.path, $parked) }
+                                try { [IO.Directory]::Move($entry.backup, $entry.path) }
+                                catch {
+                                    if ($isNewLink -and -not (Get-Item -LiteralPath $entry.path -Force -ErrorAction SilentlyContinue)) {
+                                        [IO.Directory]::Move($parked, $entry.path)
+                                    }
+                                    throw
+                                }
+                                $staged = [IO.Path]::ChangeExtension($entry.backup, 'next')
+                                foreach ($path in @($parked, $staged)) {
+                                    if (Test-ProjectJunction $path $entry.source) { [IO.Directory]::Delete($path, $false) }
+                                }
+                            }
+                            $detail = '恢复旧项目联接。'
+                        } else {
+                            if (-not $isNewLink) { break }
+                            if (-not $DryRun) { [IO.Directory]::Delete($item.FullName, $false) }
+                            $detail = '仅撤回项目联接。'
+                        }
                         $status = if ($DryRun) { 'planned' } else { 'restored' }
-                        $detail = '仅撤回项目联接。'
                     }
                     'index' {
                         if ($entry.path -ine $script:IndexPath) { throw '日志中的索引不属于当前技能库。' }
@@ -1747,6 +1844,7 @@ skill-hub v$script:Version
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
+  skill-hub.ps1 doctor -Project <目录> -FromIndex <旧索引> [-Fix] [-DryRun]  核对并迁移旧联接
   skill-hub.ps1 doctor -Fix [-DryRun]  修复索引并归档旧备份
   skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
   skill-hub.ps1 doctor -Optimize       检查入口、描述和技能检索重叠
@@ -1807,7 +1905,10 @@ switch ($Command.ToLower()) {
     }
     'list' { Invoke-List }
     'sync' { Invoke-Sync }
-    'doctor' { if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor } }
+    'doctor' {
+        if ($FromIndex -and -not $Project) { throw '-FromIndex requires -Project.' }
+        if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
+    }
     'rollback' { Invoke-Rollback }
     'mcp' {
         if (-not $Evidence) { Invoke-SkillMcp; break }

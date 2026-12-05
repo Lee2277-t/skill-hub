@@ -21,12 +21,22 @@ jobs:
       - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Run regression and release workflow tests
         run: |
           $engine = (Get-Process -Id $PID).Path
           & $engine -NoProfile -ExecutionPolicy Bypass -File tests/selftest.ps1
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $engine -NoProfile -ExecutionPolicy Bypass -File tests/release.ps1
+          exit $LASTEXITCODE
+      - name: Check the project upgrade from Skill Hub 1.3.0
+        run: |
+          $baseline = Join-Path $env:RUNNER_TEMP 'skill-hub-v1.3-baseline'
+          git archive --format=zip -o "$baseline.zip" a278e447cb945eb0740f8c5355c0396728b14dc3 -- skill-hub.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath "$baseline.zip" -DestinationPath $baseline
+          $engine = (Get-Process -Id $PID).Path
+          & $engine -NoProfile -ExecutionPolicy Bypass -File tests/upgrade.ps1 -PreviousScript (Join-Path $baseline 'skill-hub.ps1')
           exit $LASTEXITCODE
       - name: Validate the public example library
         run: |

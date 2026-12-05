@@ -49,6 +49,22 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 项目体检会列出已连接、缺少、冲突、仅项目存在和来源失效的技能。JSON 用 `source` 表示索引期待的来源，用 `actualSource` 表示当前联接目标。项目修复只补齐来源有效且目标位置空闲的联接。已有的联接、普通目录与项目规则保留。`install -Project` 和项目修复都记录本轮新建的联接。撤回时去掉命令中的 `-DryRun`，工具会核对项目和当前目标，再撤回记录中的联接。技能源文件和 `AGENTS.md` 独立保留。
 
+### 换目录升级已有项目
+
+先保留旧版的 `index.json`，用新版配置指向新技能库并运行 `index`。旧索引只用于核对项目联接的原目标，旧技能目录即使已迁走也可识别。下面的命令在新版目录执行。
+
+```powershell
+$project = 'C:\path\to\project'
+$previous = 'C:\path\to\previous\index.json'
+.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Fix -DryRun -Json
+.\skill-hub.ps1 doctor -Project $project -FromIndex $previous -Fix -Json
+.\skill-hub.ps1 install -Project $project
+```
+
+预览里的 `planned-move` 是可迁移项。只有当前联接准确指向旧索引中同名技能的唯一来源，且新版也存在有效的唯一来源，才会迁移。项目自己的技能和指向无关目录的联接保留。最后一条命令更新项目启动说明，保留文件中团队自己的内容。使用 Codex MCP 时，将客户端配置中的脚本路径更新到新版安装目录。
+
+迁移会把原联接保留在项目的 `.agents` 目录下，并在 JSON 输出的 `journal` 字段给出回滚日志。用上节的 `rollback -Project … -Journal …` 可以预览或恢复原联接。回滚会跳过后来由团队替换的位置。旧目标若已迁走，恢复的旧联接会保持原来的失效状态。启动说明由安装器独立备份，可按需恢复 `AGENTS.md` 或当前生效的 `AGENTS.override.md`。
+
 ### Codex 只读 MCP（可选）
 
 Codex 会话可配置 `skill_hub` 后通过两个工具查询和读取当前库。在受信任项目的 `.codex/config.toml` 中填写，路径替换为自己的安装位置。如果已有 MCP 配置，把这一节合并进去。
@@ -210,6 +226,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/release.ps1
 ```
 
 GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本。测试目录包含中文和空格，数据为合成样例，覆盖安装、检索、修复、部分失败和回滚。真实 Agent 的触发测试需要可用的客户端和模型服务，单独记录在发布验收报告中。
+
+GitHub Actions 还运行 v1.3.0 的跨版本验收。本地可用 `tests/upgrade.ps1 -PreviousScript 'C:\path\to\v1.3.0\skill-hub.ps1'` 复跑。它用指定旧脚本实际安装临时项目，再用当前版本验证迁移、启动说明和回滚。
 
 ## 许可
 
