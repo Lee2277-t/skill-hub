@@ -402,6 +402,45 @@ try {
         $failedReview.caseFailures[0].name -eq 'continuous Chinese')
     $task = '把这段讨论整理成会后待办，标上负责人和时间。'
     $cliRoute = Run-Hub @('route', $task, '-Json') | ConvertFrom-Json
+    $meetingDirectory = Join-Path $work 'examples/skills/协作/meeting-actions'
+    $meetingEntry = Join-Path $meetingDirectory 'SKILL.md'
+    $entryDigest = (Get-FileHash -LiteralPath $meetingEntry).Hash
+    $helperFile = Join-Path $meetingDirectory 'scripts/nested/check.ps1'
+    $referenceFile = Join-Path $meetingDirectory 'references/中文 note.md'
+    Write-Text $helperFile "throw 'Sample script must not be executed by the lock command.'"
+    Write-Text $referenceFile 'Reference contents.'
+    Write-Text (Join-Path $meetingDirectory 'unrelated.txt') 'Outside the conventional resource directories.'
+    $lockFile = Join-Path $work 'meeting skill lock.json'
+    $manifest = Run-Hub @('skill-lock', '协作/meeting-actions')
+    Write-Text $lockFile $manifest
+    $lock = $manifest | ConvertFrom-Json
+    $intact = Run-Hub @('skill-check', $lockFile) | ConvertFrom-Json
+    Assert-Test 'Skill locks are portable, include conventional resources and never execute helpers' (
+        $intact.ok -and $intact.fileCount -eq 3 -and
+        ($lock.files.path -join ',') -ceq 'SKILL.md,references/中文 note.md,scripts/nested/check.ps1' -and
+        $manifest -notmatch [regex]::Escape($work))
+    Write-Text $helperFile 'Edited script body'
+    [IO.File]::Delete($referenceFile)
+    Write-Text (Join-Path $meetingDirectory 'assets/new.txt') 'Added asset'
+    $lockDrift = Run-Hub -Arguments @('skill-check', $lockFile) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Skill locks detect added, edited and removed resources while SKILL.md remains identical' (
+        -not $lockDrift.ok -and ($lockDrift.changes.status -join ',') -ceq 'added,changed,removed' -and
+        $entryDigest -ceq (Get-FileHash -LiteralPath $meetingEntry).Hash)
+    $lockedProject = Join-Path $work '资源清单验收项目'
+    [IO.Directory]::CreateDirectory($lockedProject) | Out-Null
+    $heldLock = Run-Hub -Arguments @('doctor', '-Project', $lockedProject, '-Launch', '-SkillLock', $lockFile, '-Fix', '-Check', '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Project readiness reports skill resource drift and holds the launch repair' (
+        -not $heldLock.ready -and $heldLock.launch.skillLock.status -ceq 'drift' -and
+        $heldLock.launch.skillLock.result.changes.Count -eq 3 -and -not $heldLock.journal -and
+        -not (Test-Path -LiteralPath (Join-Path $lockedProject 'AGENTS.md')) -and
+        -not (Test-Path -LiteralPath (Join-Path $lockedProject '.agents/skills')))
+    $resourceLink = Join-Path $meetingDirectory 'references/outside'
+    [void](New-Item -ItemType Junction -Path $resourceLink -Target $launchProject)
+    try {
+        $unsupported = Run-Hub -Arguments @('skill-lock', $cliRoute.selected.id) -ExitCode 1
+        Assert-Test 'Skill locks reject resource junctions instead of hashing external workspace files' (
+            $unsupported -match 'Resource links are unsupported' -and $unsupported -match 'references/outside')
+    } finally { [IO.Directory]::Delete($resourceLink, $false) }
     $oldRelease = Run-Hub @('route', '今晚做技术发布，写一下验证和回滚方案。', '-Json') | ConvertFrom-Json
     [IO.File]::AppendAllText((Join-Path $work 'examples/skills/发布/release-checklist/SKILL.md'), 'modified after routing')
     $staleRead = Run-Hub -Arguments @('read', $oldRelease.selected.id, '-ExpectedSha256', $oldRelease.selected.sha256) -ExitCode 1

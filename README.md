@@ -108,6 +108,8 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 | `find <关键词...>` | 检索技能与知识库，按相关度排序 |
 | `route <完整任务> [-ReadMatch]` | 按任务匹配技能，可在唯一命中时校验并返回正文 |
 | `read <技能 ID> -ExpectedSha256 <哈希>` | 对照路由返回的哈希读取索引内的技能正文 |
+| `skill-lock <技能 ID>` | 生成入口和约定资源目录的文件哈希清单 |
+| `skill-check <校验清单>` | 检查相同技能有哪些文件新增、修改或删除 |
 | `route-check <用例文件>` | 复跑技能路由用例，发现变化时退出码为 1 |
 | `route-coverage <用例文件>` | 复跑用例，找出尚无用例证明的触发词和排除词 |
 | `route-review <用例文件> -ProposedRoutes <规则文件>` | 比较新旧规则，拦截未经确认的误选、歧义和排除失效 |
@@ -213,6 +215,18 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 ```
 
 报告为每个技能列出通过的唯一命中、歧义和排除用例，也列出尚未被证明的触发词和排除词。比如普通回归通过全部 10 条时，仍没有用例验证会议技能的「仅翻译」排除词。通过用例才能贡献覆盖，歧义用例单独列出。可用 `-Check` 要求每个配置的触发词至少在一次唯一命中中出现，每个排除词至少有一次通过的排除用例，适合想把规则覆盖率一起纳入 CI 的项目。
+
+### 检查技能随附资源
+
+用文件清单锁定一个技能的 `SKILL.md` 及 `references/`、`scripts/`、`assets/`、`agents/`、`prompts/` 内的文件。清单使用相对于技能目录的路径和 SHA-256，可以和项目一起提交，并在另一台 Windows 机器的索引上核验。
+
+```powershell
+.\skill-hub.ps1 skill-lock '协作/meeting-actions' | Set-Content -Encoding utf8 meeting.skill-lock.json
+.\skill-hub.ps1 skill-check meeting.skill-lock.json
+.\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -SkillLock meeting.skill-lock.json -Check -Json
+```
+
+`skill-check` 输出新增、修改和删除的文件，发现变化时以退出码 `1` 结束。把清单传给 `doctor -Launch -SkillLock`，就能同时验收项目入口和资源；清单无效或资源已变时，保留待修复的项目文件。核验只读取文件并计算哈希。支持目录里遇到目录联接或符号链接时会给出错误，便于把资源范围保留在技能目录内。
 
 ## 已知限制
 

@@ -39,6 +39,7 @@ param(
     [switch]$ReadMatch,
     [string]$ProposedRoutes = '',
     [string]$Cases = '',
+    [string]$SkillLock = '',
     [string]$ExpectedSha256 = '',
     [string]$Evidence = '',
     [switch]$Prune,
@@ -57,7 +58,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.9.0'
+$script:Version = '1.10.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1123,6 +1124,7 @@ function Get-ProjectLaunchReport {
         error = $null
         routing = [pscustomobject]@{ status = 'disabled'; ruleCount = 0; issues = @() }
         caseCheck = $null
+        skillLock = $null
     }
     if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
     elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
@@ -1156,13 +1158,25 @@ function Get-ProjectLaunchReport {
             }
         }
     }
+    if ($SkillLock) {
+        $report.skillLock = [pscustomobject]@{ status = 'index-unavailable'; result = $null; error = $null }
+        if ($null -ne $Index) {
+            try {
+                $report.skillLock.result = Test-SkillBundleLock $Index $SkillLock
+                $report.skillLock.status = if ($report.skillLock.result.ok) { 'verified' } else { 'drift' }
+            } catch {
+                $report.skillLock.status = 'invalid-lock'
+                $report.skillLock.error = $_.Exception.Message
+            }
+        }
+    }
     try {
         $report.path = Get-EffectiveInstructionPath $report.path
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
         $report.status = $plan.status
         if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready') -and
-            (-not $Cases -or $report.caseCheck.status -ceq 'passed')) {
+            (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified')) {
             if ($DryRun) { $report.action = 'planned' }
             else {
                 Write-InstructionBlock -FilePath $report.path -Label '项目启动规则' -Plan $plan -Quiet
@@ -1193,8 +1207,9 @@ function Invoke-ProjectDoctor {
     $launchReport = if ($Launch) {
         Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
     }
-    $casesFailed = $Cases -and $launchReport.caseCheck.status -cne 'passed'
-    if ($index -and $Fix -and -not $casesFailed) {
+    $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
+        ($SkillLock -and $launchReport.skillLock.status -cne 'verified')
+    if ($index -and $Fix -and -not $validationFailed) {
         if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
         Connect-ProjectSkillLinks -Links $links -Destination $destination
     }
@@ -1204,7 +1219,7 @@ function Invoke-ProjectDoctor {
     if ($Launch) {
         $report.index = $indexCheck
         $report.launch = $launchReport
-        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready') -or $casesFailed)
+        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready') -or $validationFailed)
         $report.ready = (-not $launchFailure -and -not $projectErrors.Count -and
             -not @($links | Where-Object status -in @('duplicate-source', 'invalid-name')).Count)
     }
@@ -1229,6 +1244,12 @@ function Invoke-ProjectDoctor {
                 foreach ($failure in $test.failures) {
                     Write-Bad "$($failure.name) expected $($failure.expectedStatus) [$($failure.expectedIds -join ', ')], got $($failure.decision.status) [$($failure.decision.candidates.id -join ', ')]"
                 }
+            }
+            if ($SkillLock) {
+                $lock = $report.launch.skillLock
+                Write-Host "  [技能清单 $($lock.status)] $($lock.result.id)"
+                if ($lock.error) { Write-Bad $lock.error }
+                foreach ($change in $lock.result.changes) { Write-Bad "$($change.status) $($change.path)" }
             }
         }
     }
@@ -1866,8 +1887,8 @@ function Invoke-Doctor {
 
 # ---------------------------------------------------------------- read-only MCP
 
-function Read-IndexedSkill {
-    param($Index, [string]$Id, [string]$ExpectedSha256)
+function Get-IndexedSkillFile {
+    param($Index, [string]$Id)
 
     $directory = if ($Id -ceq '.') { '' } else { $Id }
     $skill = @($Index.skills | Where-Object dir -CEQ $directory)
@@ -1882,6 +1903,13 @@ function Read-IndexedSkill {
     for ($part = $item; $part -and $part.FullName.TrimEnd('\') -ine $rootPath; $part = (Get-Item -LiteralPath (Split-Path -Parent $part.FullName) -Force)) {
         if ($part.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw '技能读取不接受库内的链接或重解析点。' }
     }
+    return $item
+}
+
+function Read-IndexedSkill {
+    param($Index, [string]$Id, [string]$ExpectedSha256)
+
+    $file = (Get-IndexedSkillFile $Index $Id).FullName
     if (-not $ExpectedSha256) { return [IO.File]::ReadAllText($file, [Text.Encoding]::UTF8) }
     $bytes = [IO.File]::ReadAllBytes($file)
     $hasher = [Security.Cryptography.SHA256]::Create()
@@ -1889,6 +1917,63 @@ function Read-IndexedSkill {
     finally { $hasher.Dispose() }
     if ($digest -ine $ExpectedSha256) { throw 'Skill content changed after indexing. Rebuild the index and route again.' }
     return [Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff)
+}
+
+function Get-SkillBundleSnapshot {
+    param($Index, [string]$Id)
+
+    $entry = Get-IndexedSkillFile $Index $Id
+    $folder = $entry.Directory
+    $prefix = $folder.FullName.TrimEnd('\') + '\'
+    $resourceFolders = @('references', 'scripts', 'assets', 'agents', 'prompts')
+    $files = [Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    $files.Add('SKILL.md', (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256).Hash)
+    $pending = [Collections.Generic.Stack[object]]::new()
+    foreach ($item in (Get-ChildItem -LiteralPath $folder.FullName -Force)) {
+        if ($item.Name -in $resourceFolders) { $pending.Push($item) }
+    }
+    while ($pending.Count) {
+        $item = $pending.Pop()
+        $relative = $item.FullName.Substring($prefix.Length).Replace('\', '/')
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Resource links are unsupported in skill locks: $relative" }
+        if ($item.PSIsContainer) {
+            foreach ($child in (Get-ChildItem -LiteralPath $item.FullName -Force)) { $pending.Push($child) }
+        } elseif ($relative -notmatch '/') {
+            throw "Expected a resource directory: $relative"
+        } else {
+            $files.Add($relative, (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash)
+        }
+    }
+    [pscustomobject]@{
+        schema = 'skill-hub.skill-lock.v1'; id = $Id
+        files = @(foreach ($pair in $files.GetEnumerator()) { [pscustomobject]@{ path = $pair.Key; sha256 = $pair.Value } })
+    }
+}
+
+function Test-SkillBundleLock {
+    param($Index, [string]$File)
+
+    $path = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($File)
+    $expected = [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) | ConvertFrom-Json
+    if ($expected.schema -cne 'skill-hub.skill-lock.v1' -or $expected.id -isnot [string] -or
+        -not $expected.id.Trim() -or $expected.files -isnot [array]) { throw 'Expected a skill-hub.skill-lock.v1 document.' }
+    $old = [Collections.Generic.SortedDictionary[string, string]]::new([StringComparer]::Ordinal)
+    foreach ($saved in $expected.files) {
+        if ($saved.path -isnot [string] -or -not $saved.path.Trim() -or $saved.path -match '\\|:|(?:^|/)\.{1,2}(?:/|$)|^/|/$|//' -or
+            $saved.sha256 -isnot [string] -or $saved.sha256 -notmatch '\A[a-f0-9]{64}\z' -or $old.ContainsKey($saved.path)) {
+            throw 'Invalid or repeated file entry in the skill lock.'
+        }
+        $old.Add($saved.path, $saved.sha256)
+    }
+    if (-not $old.ContainsKey('SKILL.md')) { throw 'The skill lock must include SKILL.md.' }
+    $actual = Get-SkillBundleSnapshot $Index $expected.id
+    $changes = @(foreach ($item in $actual.files) {
+        if (-not $old.ContainsKey($item.path)) { [pscustomobject]@{ path = $item.path; status = 'added' } }
+        elseif ($item.sha256 -ine $old[$item.path]) { [pscustomobject]@{ path = $item.path; status = 'changed' } }
+        [void]$old.Remove($item.path)
+    }
+    foreach ($missing in $old.Keys) { [pscustomobject]@{ path = $missing; status = 'removed' } })
+    [pscustomobject]@{ ok = $changes.Count -eq 0; id = $actual.id; fileCount = $actual.files.Count; changes = $changes }
 }
 
 function Add-RouteMatchContent {
@@ -2090,13 +2175,15 @@ skill-hub v$script:Version
   skill-hub.ps1 find <关键词>     检索技能与知识库
   skill-hub.ps1 route <完整任务> [-Routes <规则文件>] [-ReadMatch]  判定技能路由，可同时读取唯一命中
   skill-hub.ps1 read <技能 ID> -ExpectedSha256 <哈希>  核对并读取索引内的技能
+  skill-hub.ps1 skill-lock <技能 ID>  输出技能及约定资源文件的校验清单
+  skill-hub.ps1 skill-check <校验清单>  检查新增、改动和删除的技能资源
   skill-hub.ps1 route-check <用例文件> [-Routes <规则文件>] [-Json]  检验路由结果
   skill-hub.ps1 route-coverage <用例文件> [-Routes <规则文件>] [-Check] [-Json]  检查触发词和排除词的用例覆盖
   skill-hub.ps1 route-review <用例文件> -ProposedRoutes <规则文件> [-Routes <当前规则>] [-Json]  检查规则变更影响
   skill-hub.ps1 list             按分类列出全部技能
   skill-hub.ps1 sync [-All]      装路由器技能到各客户端（-All 才全量镜像）
   skill-hub.ps1 doctor -Project <目录> [-Fix] [-DryRun]  检查并补齐项目联接
-  skill-hub.ps1 doctor -Project <目录> -Launch [-Cases <用例文件>] [-Fix] [-Check]  检查生效规则、路由入口和任务用例
+  skill-hub.ps1 doctor -Project <目录> -Launch [-Cases <用例文件>] [-SkillLock <清单>] [-Fix] [-Check]  检查启动和资源
   skill-hub.ps1 doctor -Project <目录> -FromIndex <旧索引> [-Fix] [-DryRun]  核对并迁移旧联接
   skill-hub.ps1 doctor -Fix [-DryRun]  修复索引并归档旧备份
   skill-hub.ps1 rollback -Journal <路径> [-Project <目录>] [-DryRun]  撤销指定的修复
@@ -2130,6 +2217,17 @@ switch ($Command.ToLower()) {
     'read' {
         if (@($Query).Count -ne 1 -or $ExpectedSha256 -notmatch '\A[a-f0-9]{64}\z') { throw 'Provide one skill ID and -ExpectedSha256.' }
         Read-IndexedSkill -Index (Get-RouteIndex) -Id $Query[0] -ExpectedSha256 $ExpectedSha256
+    }
+    'skill-lock' {
+        if (@($Query).Count -ne 1 -or -not $Query[0].Trim()) { throw 'Provide one indexed skill ID.' }
+        $id = $Query[0].Replace('/', '\')
+        Get-SkillBundleSnapshot (Get-RouteIndex) $id | ConvertTo-Json -Depth 5
+    }
+    'skill-check' {
+        if (@($Query).Count -ne 1) { throw 'Provide one skill lock file.' }
+        $report = Test-SkillBundleLock (Get-RouteIndex) $Query[0]
+        ConvertTo-Json -InputObject $report -Depth 5
+        if (-not $report.ok) { exit 1 }
     }
     'route-check' {
         if (@($Query).Count -ne 1) { throw 'Provide one routing cases file.' }
@@ -2182,7 +2280,7 @@ switch ($Command.ToLower()) {
     'sync' { Invoke-Sync }
     'doctor' {
         if (($FromIndex -or $Launch) -and -not $Project) { throw '-FromIndex and -Launch require -Project.' }
-        if ($Cases -and -not $Launch) { throw '-Cases requires -Project and -Launch.' }
+        if (($Cases -or $SkillLock) -and -not $Launch) { throw '-Cases and -SkillLock require -Project and -Launch.' }
         if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
     }
     'rollback' { Invoke-Rollback }
