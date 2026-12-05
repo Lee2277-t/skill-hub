@@ -8,6 +8,8 @@ Windows 上的本地技能库维护工具。它为 **Codex 和 DSH NEXT** 生成
 
 **环境**　Windows、Windows PowerShell 5.1 或 PowerShell 7。核心 CLI 和示例可离线运行。
 
+**English quick start.** Skill Hub checks which local skill an agent should use, verifies the files that ship with it, and lets a team preview or roll back project upgrades. On Windows, extract the package and run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\examples\setup-demo.ps1`. The JSON report gives you an isolated sample project, three connected skills, and the results of ten routing cases. Start Codex or DSH NEXT in that sample project to try it with an agent.
+
 ## 五分钟试用
 
 从解压后的目录执行。命令会在临时目录建一个独立试用项目，运行启动检查和 10 个任务用例，并在 JSON 里给出项目路径和示例命中的技能 ID。可以用 `-Destination` 指定一个尚不存在的目录。
@@ -244,6 +246,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 ```powershell
 pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
 ```
+
+如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。它验证 Codex 是否能发现 MCP 工具、把真实读取结果带回下一次模型请求，以及验收日志能否核对。当需要检验模型能否自行选择和应用技能时，运行上面的真实会话测试。
 
 用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 
