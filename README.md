@@ -239,7 +239,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 }
 ```
 
-这项配置会在读取该技能前验证资源。当清单属于另一个技能、文件有增删改、或入口哈希与索引不一致时，读取报错。配置了路由的项目可用 `doctor -Launch` 预检相同路径。
+这项配置会在读取该技能前验证资源。当清单属于另一个技能、文件有增删改、或入口哈希与索引不一致时，读取报错。`doctor -Launch` 会预检全部已配置的清单，包括当前路由用不到的技能 ID。
 
 ## 已知限制
 

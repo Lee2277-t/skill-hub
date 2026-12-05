@@ -468,6 +468,15 @@ try {
         $heldLock.launch.skillLock.result.changes.Count -eq 3 -and -not $heldLock.journal -and
         -not (Test-Path -LiteralPath (Join-Path $lockedProject 'AGENTS.md')) -and
         -not (Test-Path -LiteralPath (Join-Path $lockedProject '.agents/skills')))
+    $lockedConfig.skillLocks = @{ '协作/meeting-action' = $lockFile }
+    try {
+        Write-Text $configPath (ConvertTo-Json -InputObject $lockedConfig -Depth 8)
+        $unusedLock = Run-Hub -Arguments @('doctor', '-Project', $lockedProject, '-Launch', '-Fix', '-Check', '-Json') -ExitCode 1 | ConvertFrom-Json
+    } finally { [IO.File]::WriteAllBytes($configPath, $beforeLocksConfig) }
+    Assert-Test 'Launch catches misbound configured locks even if the ID never appears in routing' (
+        $unusedLock.launch.routing.status -eq 'ready' -and $unusedLock.launch.configuredLocks.status -eq 'failed' -and
+        $unusedLock.launch.configuredLocks.failures[0].id -ceq '协作\meeting-action' -and
+        -not $unusedLock.journal -and -not (Test-Path -LiteralPath (Join-Path $lockedProject 'AGENTS.md')))
     $resourceLink = Join-Path $meetingDirectory 'references/outside'
     [void](New-Item -ItemType Junction -Path $resourceLink -Target $launchProject)
     try {

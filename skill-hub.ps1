@@ -58,7 +58,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.16.0'
+$script:Version = '1.17.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1154,6 +1154,7 @@ function Get-ProjectLaunchReport {
         routing = [pscustomobject]@{ status = 'disabled'; ruleCount = 0; issues = @() }
         caseCheck = $null
         skillLock = $null
+        configuredLocks = [pscustomobject]@{ status = 'disabled'; checked = 0; failures = @() }
     }
     if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
     elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
@@ -1199,13 +1200,29 @@ function Get-ProjectLaunchReport {
             }
         }
     }
+    if ($script:SkillLockPaths.Count) {
+        $report.configuredLocks.status = 'index-unavailable'
+        if ($null -ne $Index) {
+            $report.configuredLocks.checked = $script:SkillLockPaths.Count
+            $report.configuredLocks.failures = @(foreach ($id in ($script:SkillLockPaths.Keys | Sort-Object)) {
+                try {
+                    $file = $script:SkillLockPaths[$id]
+                    if (-not $file) { throw "The configured skill lock path could not be resolved: $id" }
+                    $checked = Test-SkillBundleLock -Index $Index -File $file -ExpectedId $id
+                    if (-not $checked.ok) { [pscustomobject]@{ id = $id; changes = $checked.changes; error = $null } }
+                } catch { [pscustomobject]@{ id = $id; changes = @(); error = $_.Exception.Message } }
+            })
+            $report.configuredLocks.status = if ($report.configuredLocks.failures.Count) { 'failed' } else { 'verified' }
+        }
+    }
     try {
         $report.path = Get-EffectiveInstructionPath $report.path
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
         $report.status = $plan.status
         if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready') -and
-            (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified')) {
+            (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified') -and
+            $report.configuredLocks.status -in @('disabled','verified')) {
             if ($DryRun) { $report.action = 'planned' }
             else {
                 $upgradeProject = if ($FromIndex) { $ProjectRoot }
@@ -1238,7 +1255,8 @@ function Invoke-ProjectDoctor {
         Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
     }
     $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
-        ($SkillLock -and $launchReport.skillLock.status -cne 'verified')
+        ($SkillLock -and $launchReport.skillLock.status -cne 'verified') -or
+        ($Launch -and $launchReport.configuredLocks.status -notin @('disabled', 'verified'))
     $guideBlocked = $FromIndex -and $Launch -and (
         $launchReport.routing.status -notin @('disabled', 'ready') -or
         ($launchReport.status -cne 'current' -and $launchReport.action -cne 'planned')
@@ -1284,6 +1302,14 @@ function Invoke-ProjectDoctor {
                 Write-Host "  [技能清单 $($lock.status)] $($lock.result.id)"
                 if ($lock.error) { Write-Bad $lock.error }
                 foreach ($change in $lock.result.changes) { Write-Bad "$($change.status) $($change.path)" }
+            }
+            if ($report.launch.configuredLocks.status -ne 'disabled') {
+                $locks = $report.launch.configuredLocks
+                Write-Host "  [已配置的技能清单 $($locks.status)] $($locks.checked)"
+                foreach ($failure in $locks.failures) {
+                    if ($failure.error) { Write-Bad "$($failure.id) $($failure.error)" }
+                    foreach ($change in $failure.changes) { Write-Bad "$($failure.id) $($change.status) $($change.path)" }
+                }
             }
         }
     }
