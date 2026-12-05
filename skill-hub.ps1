@@ -58,7 +58,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.15.0'
+$script:Version = '1.16.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -667,6 +667,10 @@ function Invoke-RouteReview {
             foreach ($veto in $rule.matchExclude) {
                 $probe = "$trigger $($veto.normalized)"
                 if ($probe.Length -le 4096) { [void]$probes.Add($probe) }
+                if ($trigger -match '[\u3400-\u4dbf\u4e00-\u9fff]\z' -and $veto.normalized -match '\A[\u3400-\u4dbf\u4e00-\u9fff]') {
+                    $joinedProbe = $trigger + $veto.normalized
+                    if ($joinedProbe.Length -le 4096) { [void]$probes.Add($joinedProbe) }
+                }
             }
         }
     }

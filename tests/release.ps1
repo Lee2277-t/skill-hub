@@ -354,6 +354,19 @@ try {
     $fullCoverage = Run-Hub @('route-coverage', $smallCases, '-Routes', $smallPolicy, '-Check', '-Json') | ConvertFrom-Json
     Assert-Test 'Strict coverage passes when successful cases exercise the unique route and every exclusion' (
         $fullCoverage.ok -and $fullCoverage.skillsWithGaps -eq 0 -and $fullCoverage.skills[0].vetoCases[0].name -eq 'decline')
+    $boundaryBefore = Join-Path $work 'Chinese boundary before.json'
+    $boundaryAfter = Join-Path $work 'Chinese boundary after.json'
+    $boundaryRules = '{"schema":"skill-hub.routes.v1","rules":[{"id":"协作/meeting-actions","any":["会后待办"],"exclude":["只翻译"]},{"id":"发布/release-announcement","any":["新闻稿"]}]}'
+    Write-Text $boundaryBefore $boundaryRules
+    Write-Text $boundaryAfter $boundaryRules.Replace('"新闻稿"', '"新闻稿","待办只"')
+    $boundaryCases = Join-Path $work 'Chinese boundary cases.json'
+    Write-Text $boundaryCases '{"schema":"skill-hub.routing-cases.v1","cases":[{"name":"ordinary meeting task","task":"整理会后待办","status":"matched","ids":["协作/meeting-actions"]}]}'
+    $boundaryReview = Run-Hub -Arguments @('route-review', $boundaryCases, '-Routes', $boundaryBefore, '-ProposedRoutes', $boundaryAfter, '-Json') -ExitCode 1 | ConvertFrom-Json
+    $joinedCollision = $boundaryReview.changes | Where-Object probe -ceq '会后待办只翻译'
+    Assert-Test 'Review catches a cross-phrase collision when Chinese task text contains no spaces' (
+        $boundaryReview.casesPassed -eq 1 -and $joinedCollision.blocked -and
+        $joinedCollision.before.status -ceq 'no-match' -and $joinedCollision.after.selected.id -ceq '发布\release-announcement' -and
+        $joinedCollision.reasons -contains 'previous-abstention-changed')
     $currentPath = Join-Path $work 'examples/routes.demo.json'
     $proposalPath = Join-Path $work 'examples/routes.proposed.demo.json'
     $reviewInputs = @($currentPath, $proposalPath, $routingCases, $indexPath)

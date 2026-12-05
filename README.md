@@ -201,10 +201,10 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 .\skill-hub.ps1 route-review examples/routing-cases.demo.json -Routes examples/routes.demo.json -ProposedRoutes examples/routes.proposed.demo.json -Root examples/skills -Hub .demo/index
 ```
 
-普通回归仍通过 10 个用例。变更审查生成 55 条探测输入，其中 6 条拦截合并。例如「会议行动项」从唯一命中变成两个技能都匹配，「会后待办 仅翻译」从无匹配变成选中会议技能。
+普通回归仍通过 10 个用例。变更审查生成 77 条探测输入，其中 10 条拦截合并。例如「会议行动项」从唯一命中变成两个技能都匹配，「会后待办仅翻译」从无匹配变成选中会议技能。
 
 - 当前规则使用 `-Routes` 或项目配置中的 `routes`。提案用 `-ProposedRoutes` 指定。两份规则共用当前索引，审查不会写入索引、配置或技能文件。
-- 探测输入取自两份规则的触发短语，并把每条规则的触发短语与它的排除短语逐一拼接。普通新增的唯一命中允许通过。原来的唯一命中变了、歧义加入了新技能，或者明确排除被绕过时，默认拦截。对有意改变的结果，在用例里加入该探测短语和期望的状态、候选 ID。通过的用例只确认对应输入。
+- 探测输入取自两份规则的触发短语，并把每条规则的触发短语与它的排除短语逐一拼接。两个短语在中文字符处相接时，还会检查不加空格的连写形式。普通新增的唯一命中允许通过。原来的唯一命中变了、歧义加入了新技能，或者明确排除被绕过时，默认拦截。对有意改变的结果，在用例里加入该探测短语和期望的状态、候选 ID。通过的用例只确认对应输入。
 - `-Json` 输出每个变化的复现短语、新旧状态、技能 ID、匹配及排除原因。用例失败或存在未经确认的拦截项时，退出码为 `1`。CI 可以直接保留这份报告。
 
 这里测的是项目显式路由规则。模型根据正文或客户端的原生技能发现机制做出的选择，用下方的真实新会话验收。
@@ -259,7 +259,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
 ```
 
-如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。它验证 Codex 是否能发现 MCP 工具、把真实读取结果带回下一次模型请求，以及验收日志能否核对。当需要检验模型能否自行选择和应用技能时，运行上面的真实会话测试。
+如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。它验证 Codex 是否能发现 MCP 工具、把真实读取结果带回下一次模型请求，以及验收日志能否核对。默认测试同一次调用里匹配并读取的流程；加 `--split-calls` 可复验先匹配、再按哈希读取的兼容流程。模型能否自行选择和应用技能，仍用上面的真实会话测试验收。
 
 用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 

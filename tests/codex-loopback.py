@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -15,17 +16,54 @@ TASK = "把这份虚构会议纪要整理成会后待办，保留负责人和期
 SKILL = r"协作\meeting-actions"
 MARKER = "[DEMO-MEETING]"
 CALL_ID = "skillhub_fixture_call"
+READ_ID = "skillhub_fixture_read"
 
 
-def find_route_tool(tools, namespace=None):
+def find_tool(tools, suffix, namespace=None):
     for tool in tools:
         name = tool.get("name") or ""
-        if name.endswith("route_task"):
+        if name.endswith(suffix):
             return name, namespace
-        nested = find_route_tool(tool.get("tools", []), name or namespace)
+        nested = find_tool(tool.get("tools", []), suffix, name or namespace)
         if nested:
             return nested
     return None
+
+
+def tool_output(body, call_id):
+    for item in body.get("input", []):
+        if isinstance(item, dict) and item.get("type") == "function_call_output" and item.get("call_id") == call_id:
+            return item.get("output")
+    return None
+
+
+def find_decision(payload):
+    if isinstance(payload, str):
+        try:
+            return find_decision(json.loads(payload))
+        except ValueError:
+            return None
+    if isinstance(payload, list):
+        for part in payload:
+            result = find_decision(part)
+            if result:
+                return result
+    if isinstance(payload, dict):
+        if payload.get("status") == "matched" and payload.get("selected"):
+            return payload["selected"]
+        return find_decision(payload.get("text") or payload.get("content"))
+    return None
+
+
+def make_call(tool, call_id, arguments):
+    name, namespace = tool
+    item = {
+        "type": "function_call", "id": "fc_" + call_id, "call_id": call_id, "name": name,
+        "arguments": json.dumps(arguments, ensure_ascii=False),
+    }
+    if namespace:
+        item["namespace"] = namespace
+    return item
 
 
 class ResponsesFixture(BaseHTTPRequestHandler):
@@ -38,28 +76,25 @@ class ResponsesFixture(BaseHTTPRequestHandler):
             return
 
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        route_tool = find_route_tool(body.get("tools", []))
-        result_seen = any(
-            isinstance(item, dict)
-            and item.get("type") == "function_call_output"
-            and item.get("call_id") == CALL_ID
-            and MARKER in json.dumps(item, ensure_ascii=False)
-            for item in body.get("input", [])
-        )
+        route_tool = find_tool(body.get("tools", []), "route_task")
+        read_tool = find_tool(body.get("tools", []), "read_skill")
+        single = not self.server.split_calls
+        final_step = 1 if single else 2
+        result_seen = MARKER in json.dumps(tool_output(body, CALL_ID if single else READ_ID), ensure_ascii=False)
         marker_seen = MARKER in json.dumps(body, ensure_ascii=False)
         count = len(self.server.requests)
         self.server.requests.append({"routeTool": bool(route_tool), "marker": marker_seen, "toolOutput": result_seen})
         response_id = f"fixture-response-{count}"
 
         if count == 0 and route_tool and not marker_seen:
-            name, namespace = route_tool
-            item = {
-                "type": "function_call", "id": "fc_skill_hub", "call_id": CALL_ID, "name": name,
-                "arguments": json.dumps({"task": TASK, "readMatched": True}, ensure_ascii=False),
-            }
-            if namespace:
-                item["namespace"] = namespace
-        elif count == 1 and result_seen:
+            item = make_call(route_tool, CALL_ID, {"task": TASK, "readMatched": single})
+        elif not single and count == 1 and read_tool and not marker_seen:
+            selected = find_decision(tool_output(body, CALL_ID))
+            if not selected or selected.get("id") != SKILL or not re.fullmatch("[0-9a-fA-F]{64}", selected.get("sha256", "")):
+                self.send_error(422)
+                return
+            item = make_call(read_tool, READ_ID, {"id": selected["id"], "expectedSha256": selected["sha256"]})
+        elif count == final_step and result_seen:
             item = {
                 "type": "message", "id": "msg_skill_hub", "role": "assistant",
                 "content": [{"type": "output_text", "text": MARKER}],
@@ -85,7 +120,7 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def verify(codex, pwsh, timeout):
+def verify(codex, pwsh, timeout, split_calls):
     release = Path(__file__).resolve().parent.parent
     shell = [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     with tempfile.TemporaryDirectory(prefix="skill-hub-codex-wire-") as directory:
@@ -105,6 +140,7 @@ def verify(codex, pwsh, timeout):
 
         with ThreadingHTTPServer(("127.0.0.1", 0), ResponsesFixture) as server:
             server.requests = []
+            server.split_calls = split_calls
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -149,13 +185,15 @@ def verify(codex, pwsh, timeout):
             )
             if checked.stdout.startswith(b"{"):
                 evidence = json.loads(checked.stdout)
+        expected_requests = 3 if split_calls else 2
         passed = bool(run.returncode == 0 and completed and applied and evidence and evidence["ok"]
-                      and len(requests) == 2 and requests[-1]["toolOutput"])
+                      and len(requests) == expected_requests and requests[-1]["toolOutput"])
         return {
             "schema": "skill-hub.codex-loopback.v1",
             "ok": passed,
             "client": "installed Codex CLI",
             "provider": "deterministic loopback fixture",
+            "mode": "separate-route-and-read" if split_calls else "combined-route-and-read",
             "cliExit": run.returncode, "requests": requests,
             "turnCompleted": completed, "responseMarker": applied, "evidence": evidence,
         }
@@ -166,13 +204,14 @@ def main():
     parser.add_argument("--codex", default="codex.exe")
     parser.add_argument("--pwsh", default="pwsh.exe")
     parser.add_argument("--timeout", type=int, choices=range(15, 121), metavar="15-120", default=45)
+    parser.add_argument("--split-calls", action="store_true", help="Verify the compatible two-tool path")
     args = parser.parse_args()
     codex = shutil.which(args.codex)
     pwsh = shutil.which(args.pwsh)
     if not codex or not pwsh:
         parser.error("Provide native Codex and PowerShell executables using --codex and --pwsh.")
     try:
-        result = verify(str(Path(codex).resolve()), str(Path(pwsh).resolve()), args.timeout)
+        result = verify(str(Path(codex).resolve()), str(Path(pwsh).resolve()), args.timeout, args.split_calls)
     except subprocess.TimeoutExpired:
         result = {"schema": "skill-hub.codex-loopback.v1", "ok": False, "state": "timeout"}
     print(json.dumps(result, ensure_ascii=True, indent=2))
