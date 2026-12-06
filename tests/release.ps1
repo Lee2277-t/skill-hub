@@ -159,6 +159,20 @@ try {
     $foreignHash = (Get-FileHash -LiteralPath $override).Hash
     Run-Hub -Arguments @('install') -ExitCode 1 | Out-Null
     Assert-Test 'Unsupported encoding leaves the original instructions intact' ((Get-FileHash -LiteralPath $override).Hash -eq $foreignHash)
+    $largeProject = Join-Path $work '首次安装长说明'
+    $largeGuide = Join-Path $largeProject 'AGENTS.override.md'
+    $teamInstructions = '说明' * 6000
+    Write-Text $largeGuide $teamInstructions
+    $installArgs = @('install', '-Project', $largeProject)
+    Run-Hub -Arguments ($installArgs + '-DryRun') -ExitCode 1 | Out-Null
+    Run-Hub -Arguments $installArgs -ExitCode 1 | Out-Null
+    $preserved = [IO.File]::ReadAllText($largeGuide) -ceq $teamInstructions -and
+        -not (Test-Path -LiteralPath (Join-Path $largeProject '.agents'))
+    Run-Hub ($installArgs + @('-InstructionBudgetBytes', '65536')) | Out-Null
+    $largeLaunch = Run-Hub @('doctor', '-Project', $largeProject, '-Launch', '-InstructionBudgetBytes', '65536', '-Check', '-Json') | ConvertFrom-Json
+    Assert-Test 'Initial install checks the Codex budget before writing rules or links and accepts a larger shared limit' (
+        $preserved -and $largeLaunch.ready -and $largeLaunch.launch.instructionBudget.blockEndBytes -gt 32768 -and
+        [IO.File]::ReadAllText($largeGuide).StartsWith($teamInstructions))
     $launchProject = Join-Path $work '启动验收项目'
     [IO.Directory]::CreateDirectory($launchProject) | Out-Null
     Run-Hub @('install', '-Project', $launchProject) | Out-Null

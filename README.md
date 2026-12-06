@@ -48,6 +48,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 同名的索引条目、路径失效的技能以及不符合客户端命名规则的技能会跳过。项目里已有同名文件或目录时会保留。目录联接直接指向本机技能库；分享项目时只提交自己确认可以公开的文件。默认 `install` 仍使用 `instructionTargets` 定义的入口。
 
+如果项目启动文件中 Skill Hub 标记块的末尾超过 Codex 默认的 32 KiB，安装和预演都会报错，保留团队文件和技能目录。团队使用自定义的 `project_doc_max_bytes` 时，可以给项目安装传入相同的 `-InstructionBudgetBytes`。
+
 ### 维护项目联接
 
 ```powershell

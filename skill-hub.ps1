@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.20.1'
+$script:Version = '1.20.2'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1387,6 +1387,9 @@ function Invoke-Install {
         $path = Get-EffectiveInstructionPath $target.Path
         $plan = Get-InstructionBlock -FilePath $path -Block $block -Label $target.Label
         if ($native) {
+            if ($plan.blockEndBytes -gt $InstructionBudgetBytes) {
+                throw "启动块末尾位于 $($plan.blockEndBytes) 字节，超过安装上限 $InstructionBudgetBytes 字节：$path"
+            }
             $links = @(Get-ProjectSkillLinks -Index $idx -Destination $destination)
             Connect-ProjectSkillLinks -Links $links -Destination $destination
             Write-ProjectSkillLinks -Links $links
@@ -2360,7 +2363,7 @@ skill-hub v$script:Version
   -Root <路径>      技能库根目录（默认 ~/.skills）
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
-  -InstructionBudgetBytes <n>  -Launch 的 Codex 启动说明字节上限（默认 32768）
+  -InstructionBudgetBytes <n>  项目安装和 -Launch 的 Codex 启动说明字节上限（默认 32768）
   -ShareReport      输出适合分享的只读 -Launch JSON 摘要
   -Json             find/index/route-check/route-review/doctor/rollback 输出 JSON
   -Check            doctor 发现故障时返回退出码 1
