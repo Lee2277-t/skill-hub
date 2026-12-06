@@ -284,14 +284,17 @@ pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 9
 
 ### 留存 MCP 调用证据
 
-只在测试项目中给 MCP 的 `args` 增加 `"-Evidence", 'C:\path\to\fresh-case.jsonl'`。每次启动用一个新的文件名，目录需要已存在。CLI 会拒绝覆盖已有文件。这份 JSONL 依次记录服务启动、客户端握手、关键词搜索的结果数、路由状态与候选、成功或失败的技能读取。路由成功后可核对读取事件的技能 ID 与 SHA-256 是否来自前面的候选。
+只在测试项目中给 MCP 的 `args` 增加 `"-Evidence", 'C:\path\to\fresh-case.jsonl'`。每次启动用一个新的文件名，目录需要已存在。CLI 会拒绝覆盖已有文件。这份 JSONL 记录服务启动、客户端握手、关键词候选、路由结果与排除项，以及技能读取结果。候选只记录技能 ID 和哈希。
 
 每份记录只用于一个服务会话和一个任务，可以这样核验。命令返回 JSON，验收未通过时退出码为 `1`。关键词搜索必须在路由之后。会议用例还要求按候选的哈希读取。歧义和无匹配用例要求候选数量符合结果，且没有成功读取 MCP 技能。
 
 ```powershell
 .\skill-hub.ps1 evidence-check 'C:\path\to\meeting.jsonl' matched '协作\meeting-actions'
 .\skill-hub.ps1 evidence-check 'C:\path\to\unrelated.jsonl' no-match
+.\skill-hub.ps1 evidence-check 'C:\path\to\discovery.jsonl' fallback '写作\参考文献规范'
 ```
+
+`fallback` 验收规则未命中后通过关键词检索找到的技能。它核对目标技能没有被路由排除，先出现在检索结果中，再按相同哈希成功读取一次。旧版日志仍可用原有的 `matched`、`ambiguous` 和 `no-match` 模式验收。
 
 文件只含调用结果和技能标识，省略用户任务、检索词、技能正文和异常原文。用项目自己的技能时，发布记录前确认目录名可公开。原生技能调用需从客户端的工具记录核验；最终回复是否采用技能需单独核对。
 

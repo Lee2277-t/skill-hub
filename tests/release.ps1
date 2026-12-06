@@ -716,6 +716,22 @@ try {
     $invalidAmbiguity = Run-Hub -Arguments @('evidence-check', $checkFile, 'ambiguous') -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Evidence accepts a routed fallback and real ambiguity but rejects inconsistent candidates' (
         $fallbackVerified.ok -and $ambiguousVerified.ok -and $invalidAmbiguity.result -ceq 'unexpected-route-candidates')
+    $fallbackArgs = @('evidence-check', $checkFile, 'fallback', $cliRoute.selected.id)
+    Write-Text $checkFile ($evidenceLines[0, 1, 9, 2, 7] -join "`n")
+    $pinnedFallback = Run-Hub $fallbackArgs | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 9, 7, 2] -join "`n")
+    $lateSearch = Run-Hub -Arguments $fallbackArgs -ExitCode 1 | ConvertFrom-Json
+    Write-Text $checkFile ($evidenceLines[0, 1, 9, 2, 3] -join "`n")
+    $unpinnedFallback = Run-Hub -Arguments $fallbackArgs -ExitCode 1 | ConvertFrom-Json
+    $excludedRoute = $evidenceLines[9] | ConvertFrom-Json
+    $excludedRoute.excludedIds = @($cliRoute.selected.id)
+    $blockedRoute = ConvertTo-Json -InputObject $excludedRoute -Compress -Depth 5
+    Write-Text $checkFile ((@($evidenceLines[0, 1]) + $blockedRoute + $evidenceLines[2, 7]) -join "`n")
+    $excludedFallback = Run-Hub -Arguments $fallbackArgs -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Fallback evidence requires a preceding search, a matching pinned read, and a non-excluded skill' (
+        $pinnedFallback.ok -and $pinnedFallback.routeOutcome -ceq 'no-match' -and $pinnedFallback.successfulReads -eq 1 -and
+        $lateSearch.result -ceq 'missing-pinned-search-candidate' -and $unpinnedFallback.result -ceq 'unexpected-or-unpinned-read' -and
+        $excludedFallback.result -ceq 'excluded-fallback-skill')
     Write-Text $checkFile ($evidenceLines[0, 1, 11, 12] -join "`n")
     $combinedProof = Run-Hub @('evidence-check', $checkFile, 'matched', $cliRoute.selected.id) | ConvertFrom-Json
     Assert-Test 'A combined request preserves routing and read evidence without storing the returned content' (

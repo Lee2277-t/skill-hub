@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.23.0'
+$script:Version = '1.24.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -2260,7 +2260,11 @@ function Invoke-SkillMcp {
                                 @{ id = $id; name = $_.name; description = $_.description; sha256 = $_.hash }
                             })
                             $body = ConvertTo-Json -InputObject @{ skills = $candidates } -Depth 5 -Compress
-                            $evidenceEntry = @{ event = 'search_skills'; outcome = 'ok'; candidateCount = $candidates.Count }
+                            if ($EvidenceWriter) {
+                                $evidenceEntry = @{ event = 'search_skills'; outcome = 'ok'; candidateCount = $candidates.Count; candidates = @(
+                                    $candidates | ForEach-Object { @{ id = $_.id; sha256 = $_.sha256 } }
+                                ) }
+                            }
                         }
                         'read_skill' {
                             if ($arguments.id -isnot [string] -or -not $arguments.id) { throw '请提供检索返回的技能 id。' }
@@ -2276,9 +2280,11 @@ function Invoke-SkillMcp {
                             }
                             $decision = Get-RouteDecision $arguments.task @(Read-RouteRules $index)
                             if ($EvidenceWriter) {
-                                $evidenceEntry = @{ event = 'route_task'; outcome = $decision.status; candidates = @(
-                                    $decision.candidates | ForEach-Object { @{ id = $_.id; sha256 = $_.sha256 } }
-                                ) }
+                                $evidenceEntry = @{
+                                    event = 'route_task'; outcome = $decision.status
+                                    candidates = @($decision.candidates | ForEach-Object { @{ id = $_.id; sha256 = $_.sha256 } })
+                                    excludedIds = @($decision.excluded | ForEach-Object { $_.id })
+                                }
                             }
                             if ($arguments.readMatched) {
                                 if ($EvidenceWriter -and $decision.status -ceq 'matched') {
@@ -2324,6 +2330,7 @@ function Test-McpEvidence {
     }
     $routes = @($events | Where-Object event -CEQ 'route_task')
     $reads = @($events | Where-Object { $_.event -ceq 'read_skill' -and $_.outcome -ceq 'ok' })
+    $expectedRoute = if ($Status -ceq 'fallback') { 'no-match' } else { $Status }
     $outcome = $null
     $routeOffset = -1
     $candidates = @()
@@ -2341,14 +2348,33 @@ function Test-McpEvidence {
     elseif (@($events | Where-Object { $_.event -ceq 'search_skills' -and [Array]::IndexOf($events, $_) -lt $routeOffset }).Count) {
         'search-before-route'
     }
-    elseif ($outcome -cne $Status) { 'unexpected-route-outcome' }
-    elseif ($candidates -isnot [array] -or ($Status -ceq 'no-match' -and $candidates.Count) -or
-        ($Status -ceq 'ambiguous' -and $candidates.Count -lt 2) -or
+    elseif ($outcome -cne $expectedRoute) { 'unexpected-route-outcome' }
+    elseif ($candidates -isnot [array] -or ($expectedRoute -ceq 'no-match' -and $candidates.Count) -or
+        ($expectedRoute -ceq 'ambiguous' -and $candidates.Count -lt 2) -or
         @($candidates | Where-Object {
             $_.id -isnot [string] -or -not $_.id.Trim() -or $_.sha256 -isnot [string] -or $_.sha256 -notmatch '\A[a-f0-9]{64}\z'
         }).Count -or
         @($candidates.id | Where-Object { $_ } | Select-Object -Unique).Count -ne $candidates.Count) {
         'unexpected-route-candidates'
+    }
+    elseif ($Status -ceq 'fallback') {
+        if ($routes[0].excludedIds -isnot [array]) { 'missing-route-exclusions' }
+        elseif ($routes[0].excludedIds -contains $Id) { 'excluded-fallback-skill' }
+        elseif (-not $reads.Count) { 'missing-read' }
+        elseif ($reads.Count -ne 1 -or $reads[0].id -cne $Id -or
+            $reads[0].sha256 -isnot [string] -or $reads[0].sha256 -notmatch '\A[a-f0-9]{64}\z') {
+            'unexpected-or-unpinned-read'
+        } else {
+            $read = $reads[0]
+            $readOffset = [Array]::IndexOf($events, $read)
+            $pinned = @(for ($i = $routeOffset + 1; $i -lt $readOffset; $i++) {
+                $search = $events[$i]
+                if ($search.event -ceq 'search_skills' -and $search.outcome -ceq 'ok' -and $search.candidates -is [array]) {
+                    $search.candidates | Where-Object { $_.id -ceq $Id -and $_.sha256 -ieq $read.sha256 }
+                }
+            })
+            if ($pinned.Count) { 'verified' } else { 'missing-pinned-search-candidate' }
+        }
     }
     elseif ($Status -cne 'matched') {
         if ($reads.Count) { 'unexpected-read' } else { 'verified' }
@@ -2390,7 +2416,7 @@ skill-hub v$script:Version
   skill-hub.ps1 doctor -Optimize       检查入口、描述和技能检索重叠
   skill-hub.ps1 doctor [技能名]  核对索引、客户端技能及本地文件引用
   skill-hub.ps1 mcp [-Evidence <新文件>]  启动 MCP，可选记录最小验收证据
-  skill-hub.ps1 evidence-check <文件> <matched|ambiguous|no-match> [技能 ID]  核验一次 MCP 验收
+  skill-hub.ps1 evidence-check <文件> <matched|ambiguous|no-match|fallback> [技能 ID]  核验一次 MCP 验收
   skill-hub.ps1 install -Project <目录> [-DryRun]  连接项目的原生技能并写入启动规则
   skill-hub.ps1 install          把"先检索再动手"的说明写进 DSH/Codex 的 AGENTS.md
   skill-hub.ps1 adopt [-DryRun]  把只在客户端里的技能并入中心库（只复制）
@@ -2509,10 +2535,11 @@ switch ($Command.ToLower()) {
     }
     'evidence-check' {
         $status = @($Query)[1]
-        if ($status -cnotin @('matched', 'ambiguous', 'no-match') -or
-            ($status -ceq 'matched' -and (@($Query).Count -ne 3 -or -not $Query[2].Trim())) -or
-            ($status -cne 'matched' -and @($Query).Count -ne 2)) {
-            throw 'Provide a recording, expected route status, and a skill ID for matched.'
+        $needsId = $status -cin @('matched', 'fallback')
+        if ($status -cnotin @('matched', 'ambiguous', 'no-match', 'fallback') -or
+            ($needsId -and (@($Query).Count -ne 3 -or -not $Query[2].Trim())) -or
+            (-not $needsId -and @($Query).Count -ne 2)) {
+            throw 'Provide a recording, expected outcome, and a skill ID for matched or fallback.'
         }
         $report = Test-McpEvidence $Query[0] $status $Query[2]
         ConvertTo-Json -InputObject $report -Compress
