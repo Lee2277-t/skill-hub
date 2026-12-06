@@ -272,7 +272,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
 ```
 
-如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。默认测试同一次调用里匹配并读取的流程。`--case release` 验证技术发布和对外公告的排除规则，`--case ambiguous` 和 `--case unrelated` 验证歧义或无匹配时没有把技能正文传给客户端。会议和发布用例都可加 `--split-calls`，复验先匹配、再按哈希读取的流程。模型能否自行选择和应用技能，仍用上面的真实会话测试验收。
+如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。默认测试同一次调用里匹配并读取的流程。`--case release` 验证技术发布和对外公告的排除规则，`--case ambiguous` 和 `--case unrelated` 验证歧义或无匹配时没有把技能正文传给客户端，`--case fallback` 验证通过关键词找到规则外的技能并按哈希读取。会议和发布用例都可加 `--split-calls`，复验先匹配、再按哈希读取的流程。模型能否自行选择和应用技能，仍用上面的真实会话测试验收。
 
 用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 
@@ -320,7 +320,7 @@ GitHub Actions 还会验收从公开版 v1.0.0 更新 Codex、DSH 启动文件�
 python tools/package_candidate.py --output 'C:\path\to\candidate'
 ```
 
-发布时可加 `--verify-codex` 并传入本机 `codex.exe` 的完整路径。构建会从同一份解压后的 ZIP 验证两种 PowerShell 下各四个客户端协议用例，通过后再写入候选包和含 ZIP 哈希的 `native-codex-verification.json`。这些用例使用本机测试服务，无需云端模型或账号。
+发布时可加 `--verify-codex` 并传入本机 `codex.exe` 的完整路径。构建会从同一份解压后的 ZIP 验证两种 PowerShell 下各五个客户端协议用例，通过后再写入候选包和含 ZIP 哈希的 `native-codex-verification.json`。用 `--revision` 选择旧版时，构建按所选版本随包的用例执行，最低支持 v1.22.1。这些用例使用本机测试服务，无需云端模型或账号。
 
 ## 许可
 

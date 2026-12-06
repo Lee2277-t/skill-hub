@@ -21,8 +21,11 @@ CASES = {
                   "ambiguous", (r"发布\release-checklist", r"发布\release-announcement"), "请确认是技术验收还是对外公告？"),
     "unrelated": ("给出一个植物拉丁学名的排版示例。",
                   "no-match", (), "属名首字母大写，种加词小写。"),
+    "fallback": ("Normalize bibliography identifiers consistently across this draft.",
+                 "fallback", (r"writing\bibliography-guide",), "[DEMO-FALLBACK]"),
 }
 CALL_ID = "skillhub_fixture_call"
+SEARCH_ID = "skillhub_fixture_search"
 READ_ID = "skillhub_fixture_read"
 
 
@@ -44,21 +47,21 @@ def tool_output(body, call_id):
     return None
 
 
-def find_decision(payload):
+def find_payload(payload, key):
     if isinstance(payload, str):
         try:
-            return find_decision(json.loads(payload))
+            return find_payload(json.loads(payload), key)
         except ValueError:
             return None
     if isinstance(payload, list):
         for part in payload:
-            result = find_decision(part)
+            result = find_payload(part, key)
             if result:
                 return result
     if isinstance(payload, dict):
-        if payload.get("status") in ("matched", "ambiguous", "no-match"):
+        if key in payload:
             return payload
-        return find_decision(payload.get("text") or payload.get("content"))
+        return find_payload(payload.get("text") or payload.get("content"), key)
     return None
 
 
@@ -83,17 +86,22 @@ class ResponsesFixture(BaseHTTPRequestHandler):
             return
 
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        route_tool = find_tool(body.get("tools", []), "route_task")
-        read_tool = find_tool(body.get("tools", []), "read_skill")
+        tools = body.get("tools", [])
+        route_tool = find_tool(tools, "route_task")
+        read_tool = find_tool(tools, "read_skill")
         task, status, skill_ids, reply = self.server.case
         single = not self.server.split_calls
         final_step = 1 if single else 2
+        if status == "fallback":
+            final_step = 3
         delivered = tool_output(body, CALL_ID if single else READ_ID)
         marker_seen = "[DEMO-" in json.dumps(body, ensure_ascii=False)
         if status == "matched":
             result_seen = reply in json.dumps(delivered, ensure_ascii=False)
+        elif status == "fallback":
+            result_seen = reply in json.dumps(tool_output(body, READ_ID), ensure_ascii=False)
         else:
-            decision = find_decision(delivered)
+            decision = find_payload(delivered, "status")
             result_seen = bool(decision and decision["status"] == status and not marker_seen
                                and decision.get("selected") is None and "content" in decision and decision["content"] is None
                                and {entry["id"] for entry in decision["candidates"]} == set(skill_ids))
@@ -103,8 +111,23 @@ class ResponsesFixture(BaseHTTPRequestHandler):
 
         if count == 0 and route_tool and not marker_seen:
             item = make_call(route_tool, CALL_ID, {"task": task, "readMatched": single})
+        elif status == "fallback" and count == 1 and not marker_seen:
+            decision = find_payload(tool_output(body, CALL_ID), "status")
+            search_tool = find_tool(tools, "search_skills")
+            if (not decision or decision["status"] != "no-match" or "content" not in decision
+                    or decision["content"] is not None or not search_tool):
+                self.send_error(422)
+                return
+            item = make_call(search_tool, SEARCH_ID, {"query": "bibliography identifiers"})
+        elif status == "fallback" and count == 2 and read_tool and not marker_seen:
+            search = find_payload(tool_output(body, SEARCH_ID), "skills") or {}
+            chosen = next((candidate for candidate in search.get("skills", []) if candidate["id"] in skill_ids), None)
+            if not chosen or not re.fullmatch("[0-9a-fA-F]{64}", chosen.get("sha256") or ""):
+                self.send_error(422)
+                return
+            item = make_call(read_tool, READ_ID, {"id": chosen["id"], "expectedSha256": chosen["sha256"]})
         elif not single and count == 1 and read_tool and not marker_seen:
-            decision = find_decision(tool_output(body, CALL_ID)) or {}
+            decision = find_payload(tool_output(body, CALL_ID), "status") or {}
             selected = decision.get("selected") or {}
             if selected.get("id") not in skill_ids or not re.fullmatch("[0-9a-fA-F]{64}", selected.get("sha256", "")):
                 self.send_error(422)
@@ -148,6 +171,12 @@ def verify(codex, pwsh, timeout, split_calls, case_name):
             capture_output=True, check=True, timeout=90,
         )
         sample = json.loads(setup.stdout)
+        if status == "fallback":
+            entry = fixture / "examples/skills/writing/bibliography-guide/SKILL.md"
+            entry.parent.mkdir(parents=True)
+            entry.write_text("---\nname: bibliography-guide\ndescription: Normalize bibliography identifiers.\n---\n\n"
+                             + reply + "\n", encoding="utf8")
+            subprocess.run(shell + [sample["tool"], "index"], capture_output=True, check=True, timeout=45)
         trace = fixture / "wire-evidence.jsonl"
         home = temp / "codex-home"
         home.mkdir()
@@ -197,18 +226,22 @@ def verify(codex, pwsh, timeout, split_calls, case_name):
         )
         evidence = None
         if trace.is_file():
+            expected_id = list(skill_ids) if status in ("matched", "fallback") else []
             checked = subprocess.run(
-                shell + [sample["tool"], "evidence-check", str(trace), status] + (list(skill_ids) if status == "matched" else []),
+                shell + [sample["tool"], "evidence-check", str(trace), status] + expected_id,
                 capture_output=True, timeout=20,
             )
             if checked.stdout.startswith(b"{"):
                 evidence = json.loads(checked.stdout)
         expected_requests = 3 if split_calls else 2
+        mode = "separate-route-and-read" if split_calls else "combined-route-and-read"
+        if status == "fallback":
+            expected_requests = 4
+            mode = "keyword-fallback-and-read"
+        elif status != "matched":
+            mode = "route-without-read"
         passed = bool(run.returncode == 0 and completed and applied and evidence and evidence["ok"]
                       and len(requests) == expected_requests and requests[-1]["toolOutput"])
-        mode = "separate-route-and-read" if split_calls else "combined-route-and-read"
-        if status != "matched":
-            mode = "route-without-read"
         return {
             "schema": "skill-hub.codex-loopback.v1",
             "ok": passed,

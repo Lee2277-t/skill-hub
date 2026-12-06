@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -21,7 +22,6 @@ SUITES = {
     "upgrade": r"Passed (\d+) upgrade checks\.",
     "legacy": r"Passed (\d+) legacy checks\.",
 }
-CODEX_CASES = ("meeting", "release", "ambiguous", "unrelated")
 
 
 def git(*args):
@@ -55,9 +55,9 @@ def verify_engine(engine, extracted, baselines, temp):
     return runs
 
 
-def verify_codex_engine(engine, extracted, codex):
+def verify_codex_engine(engine, extracted, codex, case_names):
     cases = []
-    for name in CODEX_CASES:
+    for name in case_names:
         command = [sys.executable, str(extracted / "tests/codex-loopback.py"),
                    "--codex", str(codex), "--pwsh", engine, "--case", name]
         if name == "release":
@@ -132,6 +132,11 @@ def package(revision, output, codex=None):
         for private in ("skill-hub.config.json", ".demo", ".git"):
             if (extracted / private).exists():
                 raise RuntimeError(f"Unexpected private entry in the source archive: {private}")
+        if codex:
+            harness = extracted / "tests/codex-loopback.py"
+            case_names = tuple(runpy.run_path(str(harness)).get("CASES", ())) if harness.is_file() else ()
+            if not case_names:
+                raise ValueError("--verify-codex requires an archived Codex harness with named cases (v1.22.1 or newer).")
 
         baselines = {}
         for check, parent in baseline_commits.items():
@@ -145,7 +150,7 @@ def package(revision, output, codex=None):
                 native = {
                     "commit": commit, "archiveSha256": digest,
                     "clientVersion": decoder(subprocess.check_output([str(codex), "--version"], timeout=20)).strip(),
-                    "runs": list(pool.map(lambda engine: verify_codex_engine(engine, extracted, codex), ENGINES)),
+                    "runs": list(pool.map(lambda engine: verify_codex_engine(engine, extracted, codex, case_names), ENGINES)),
                 }
                 artifacts["native-codex-verification.json"] = (json.dumps(native, indent=2) + "\n").encode("utf8")
         report = {"commit": commit, "baselines": baseline_commits, "sha256": digest, "tests": checks}
