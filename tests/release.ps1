@@ -117,6 +117,14 @@ try {
     Assert-Test 'Keyword search normalizes width and orders knowledge by actual relevance' (
         $wideSearch.skills.Count -eq 1 -and $wideSearch.skills[0].name -ceq 'meeting-actions' -and
         $knowledgeSearch.knowledge.Count -eq 2 -and $knowledgeSearch.knowledge[0].id -ceq '落地发布')
+    $emptyQuery = Run-Hub -Arguments @('find', '-Json') -ExitCode 1 | ConvertFrom-Json
+    $searchHub = Join-Path $work 'missing search index'
+    $missingSearchIndex = Run-Hub -Arguments @('find', '会议纪要', '-Hub', $searchHub, '-Json') -ExitCode 1 | ConvertFrom-Json
+    Write-Text (Join-Path $searchHub 'index.json') '{ malformed search index'
+    $invalidSearchIndex = Run-Hub -Arguments @('find', '会议纪要', '-Hub', $searchHub, '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'JSON search distinguishes valid empty results from an empty query or an unusable index' (
+        -not $none.error -and $none.skills.Count -eq 0 -and $emptyQuery.error -ceq 'empty-query' -and
+        $missingSearchIndex.error -ceq 'index-missing' -and $invalidSearchIndex.error -ceq 'index-invalid')
 
     $skillText = [IO.File]::ReadAllText((Join-Path $work 'examples\skills\协作\meeting-actions\SKILL.md'))
     $backupName = 'meeting-actions.bak-20261129'

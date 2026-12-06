@@ -256,6 +256,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 ## 已知限制
 
 - `find` 按关键词匹配，全角和半角字母、数字及标点可互相匹配。需要在完整任务中识别同义词时，在规则文件中列出项目实际用的短语。
+- `find -Json` 遇到空查询或索引缺失、损坏时，返回带 `error` 的 JSON，退出码为 `1`。有效查询无匹配时，返回空数组，退出码为 `0`。
 - 多行技能描述会合并空白后进入索引。YAML 的 `>`、`|` 及其缩进、尾部换行指示符都可用于描述，描述中的缩进分隔线会保留为正文。[YAML 块标量格式](https://yaml.org/spec/1.2.2/#811-block-scalar-headers)
 - **知识库只索引标题**，没有做正文全文检索。
 - **`sync` 不删东西**。客户端里同名的真实目录会被记为"冲突"并跳过，

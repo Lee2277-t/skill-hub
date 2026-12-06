@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.25.2'
+$script:Version = '1.26.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -402,10 +402,25 @@ function Read-Index {
 function Invoke-Find {
     param([string[]]$Terms = $Query, [int]$Limit = $Top, $SearchIndex, [switch]$ReturnObject)
 
+    $words = @($Terms | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ } | Select-Object -Unique)
+    if ($Json -and -not $ReturnObject) {
+        $searchError = $null
+        if (-not $words.Count) { $searchError = 'empty-query' }
+        elseif (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { $searchError = 'index-missing' }
+        else {
+            try {
+                $SearchIndex = Read-IndexSnapshot
+                if ($SearchIndex.skills -isnot [array]) { $searchError = 'index-invalid' }
+            } catch { $searchError = 'index-invalid' }
+        }
+        if ($searchError) {
+            ConvertTo-Json -InputObject @{ query = ($words -join ' '); skills = @(); knowledge = @(); error = $searchError }
+            exit 1
+        }
+    }
     $idx = if ($SearchIndex) { $SearchIndex } else { Read-Index }
     if (-not $idx) { return }
 
-    $words = @($Terms | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ } | Select-Object -Unique)
     if ($words.Count -eq 0) { Write-Bad '用法: kb.ps1 find <关键词...>'; return }
 
     $form = [Text.NormalizationForm]::FormKC
