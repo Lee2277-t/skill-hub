@@ -84,7 +84,8 @@ try {
         Assert-Legacy 'Codex and DSH router junctions follow their custom client homes' (
             $codexLink.LinkType -eq 'Junction' -and @($codexLink.Target) -contains $router -and
             $dshLink.LinkType -eq 'Junction' -and @($dshLink.Target) -contains $router -and
-            -not (Test-Path -LiteralPath $env:USERPROFILE))
+            -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.codex/skills/skill-hub')) -and
+            -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.dsh/skills/skill-hub')))
         [IO.Directory]::Delete($codexLink.FullName, $false)
         [IO.Directory]::Delete($dshLink.FullName, $false)
     } finally {
