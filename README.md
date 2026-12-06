@@ -74,6 +74,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `ready`。无法使用索引时，项目体检保留可解析的报告，暂不修复联接或启动文件。用 `-Cases` 加入和 `route-check` 相同的用例文件，就能在一份报告里检查同一份索引、启动说明、技能校验和任务预期。失败用例会列出预期和实际的候选技能。启用 `-Cases` 后，失败或不可运行的用例会拦住当次 `-Fix`，待用例通过后再写入变更。
 
+`launch.instructionBudget` 会计算从文件开头到 Skill Hub 标记块末尾的 UTF-8 字节数，默认用 Codex 的 32 KiB 上限。超过上限时，体检会标记未就绪，保留团队文件。使用自定义 `project_doc_max_bytes` 时，可以用 `-InstructionBudgetBytes` 传入同一上限。这项检查只计指定目录下的文件，其他目录或全局说明仍要按真实会话核验。[Codex 启动文件说明](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+
 ### 换目录升级已有项目
 
 先保留旧版的 `index.json`，用新版配置指向新技能库并运行 `index`。旧索引只用于核对项目联接的原目标，旧技能目录即使已迁走也可识别。下面的命令在新版目录执行。

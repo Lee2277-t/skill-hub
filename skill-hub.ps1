@@ -35,6 +35,7 @@ param(
     [string]$Project = '',
     [string]$FromIndex = '',
     [switch]$Launch,
+    [ValidateRange(0, 2147483647)][int]$InstructionBudgetBytes = 32768,
     [string]$Routes = '',
     [switch]$ReadMatch,
     [string]$ProposedRoutes = '',
@@ -58,7 +59,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.17.0'
+$script:Version = '1.18.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -902,16 +903,21 @@ function Get-InstructionBlock {
     if ($beginCount -ne $endCount -or $beginCount -gt 1 -or $beginCount -ne $matchesFound.Count) {
         throw "[$Label] 已有不完整或重复的 skill-hub 标记：$FilePath"
     }
+    $blockStart = 0
     $updated = if ($matchesFound.Count) {
         $m = $matchesFound[0]
+        $blockStart = $m.Index
         $existing.Substring(0, $m.Index) + $blockForFile + $existing.Substring($m.Index + $m.Length)
     } elseif ($existing.Length) {
-        $existing + $newline + $newline + $blockForFile + $newline
+        $prefix = $existing + $newline + $newline
+        $blockStart = $prefix.Length
+        $prefix + $blockForFile + $newline
     } else {
         $blockForFile + $newline
     }
     $status = if ($updated -ceq $existing) { 'current' } elseif ($matchesFound.Count) { 'stale-block' } else { 'missing-block' }
-    [pscustomobject]@{ status = $status; bytes = $bytes; updated = $updated; encoding = $encoding }
+    $blockEndBytes = $encoding.GetPreamble().Length + $encoding.GetByteCount($updated.Substring(0, $blockStart + $blockForFile.Length))
+    [pscustomobject]@{ status = $status; bytes = $bytes; updated = $updated; encoding = $encoding; blockEndBytes = $blockEndBytes }
 }
 
 function Write-InstructionBlock {
@@ -1155,6 +1161,7 @@ function Get-ProjectLaunchReport {
         caseCheck = $null
         skillLock = $null
         configuredLocks = [pscustomobject]@{ status = 'disabled'; checked = 0; failures = @() }
+        instructionBudget = [pscustomobject]@{ limitBytes = $InstructionBudgetBytes; blockEndBytes = $null; fits = $null }
     }
     if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
     elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
@@ -1220,9 +1227,11 @@ function Get-ProjectLaunchReport {
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
         $report.status = $plan.status
+        $report.instructionBudget.blockEndBytes = $plan.blockEndBytes
+        $report.instructionBudget.fits = $plan.blockEndBytes -le $InstructionBudgetBytes
         if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready') -and
             (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified') -and
-            $report.configuredLocks.status -in @('disabled','verified')) {
+            $report.configuredLocks.status -in @('disabled','verified') -and $report.instructionBudget.fits) {
             if ($DryRun) { $report.action = 'planned' }
             else {
                 $upgradeProject = if ($FromIndex) { $ProjectRoot }
@@ -1256,7 +1265,8 @@ function Invoke-ProjectDoctor {
     }
     $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
         ($SkillLock -and $launchReport.skillLock.status -cne 'verified') -or
-        ($Launch -and $launchReport.configuredLocks.status -notin @('disabled', 'verified'))
+        ($Launch -and ($launchReport.configuredLocks.status -notin @('disabled', 'verified') -or
+            $launchReport.instructionBudget.fits -eq $false))
     $guideBlocked = $FromIndex -and $Launch -and (
         $launchReport.routing.status -notin @('disabled', 'ready') -or
         ($launchReport.status -cne 'current' -and $launchReport.action -cne 'planned')
@@ -1287,6 +1297,9 @@ function Invoke-ProjectDoctor {
             Write-Host "  [$($report.launch.status)] $($report.launch.path)"
             if ($report.launch.action) { Write-Dim $report.launch.action }
             if ($report.launch.error) { Write-Bad $report.launch.error }
+            if ($report.launch.instructionBudget.fits -eq $false) {
+                Write-Bad "启动块末尾位于 $($report.launch.instructionBudget.blockEndBytes) 字节，超过检查上限 $InstructionBudgetBytes 字节。"
+            }
             Write-Host "  [路由 $($report.launch.routing.status)] $($report.launch.routing.ruleCount)"
             foreach ($issue in $report.launch.routing.issues) { Write-Bad "$($issue.id) $($issue.error)" }
             if ($Cases) {
@@ -2307,6 +2320,7 @@ skill-hub v$script:Version
   -Root <路径>      技能库根目录（默认 ~/.skills）
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
+  -InstructionBudgetBytes <n>  -Launch 的 Codex 启动说明字节上限（默认 32768）
   -Json             find/index/route-check/route-review/doctor/rollback 输出 JSON
   -Check            doctor 发现故障时返回退出码 1
   -DryRun           只演练
@@ -2389,6 +2403,7 @@ switch ($Command.ToLower()) {
     'doctor' {
         if (($FromIndex -or $Launch) -and -not $Project) { throw '-FromIndex and -Launch require -Project.' }
         if (($Cases -or $SkillLock) -and -not $Launch) { throw '-Cases and -SkillLock require -Project and -Launch.' }
+        if ($PSBoundParameters.ContainsKey('InstructionBudgetBytes') -and -not $Launch) { throw '-InstructionBudgetBytes requires -Project and -Launch.' }
         if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
     }
     'rollback' { Invoke-Rollback }

@@ -201,6 +201,28 @@ try {
     Assert-Test 'Launch check identifies an obsolete command and the fix is idempotent' (
         $staleLaunch.launch.status -eq 'stale-block' -and $fixedLaunch.launch.action -eq 'updated' -and
         $repeatLaunch.ready -and -not $repeatLaunch.launch.action -and [IO.File]::ReadAllText($launchOverride) -ceq $cleanOverride)
+    $longNote = '说明' * 6000
+    $bomUtf8 = New-Object Text.UTF8Encoding($true)
+    $longBefore = $longNote + "`r`n" + $cleanOverride
+    [IO.File]::WriteAllText($launchOverride, $longBefore, $bomUtf8)
+    $longHash = (Get-FileHash -LiteralPath $launchOverride).Hash
+    $ending = '<!-- SKILL-HUB:END -->'
+    $lastByte = 3 + [Text.Encoding]::UTF8.GetByteCount($longBefore.Substring(0, $longBefore.IndexOf($ending) + $ending.Length))
+    $truncated = Run-Hub -Arguments ($launchArgs + @('-Fix', '-Check')) -ExitCode 1 | ConvertFrom-Json
+    $higherBudget = Run-Hub ($launchArgs + @('-InstructionBudgetBytes', '65536', '-Check')) | ConvertFrom-Json
+    Assert-Test 'Codex budget checks UTF-8 bytes through the end of the managed block and holds unsafe repair' (
+        $truncated.launch.status -eq 'current' -and -not $truncated.ready -and -not $truncated.launch.instructionBudget.fits -and
+        $truncated.launch.instructionBudget.limitBytes -eq 32768 -and $truncated.launch.instructionBudget.blockEndBytes -eq $lastByte -and
+        $higherBudget.ready -and $higherBudget.launch.instructionBudget.fits -and
+        $longHash -ceq (Get-FileHash -LiteralPath $launchOverride).Hash)
+    Write-Text $launchOverride ($cleanOverride + "`r`n" + $longNote)
+    $longAfter = Run-Hub ($launchArgs + '-Check') | ConvertFrom-Json
+    $cutByte = [string]($longAfter.launch.instructionBudget.blockEndBytes - 1)
+    $oneByteShort = Run-Hub -Arguments ($launchArgs + @('-InstructionBudgetBytes', $cutByte, '-Check')) -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Text after the managed block does not consume its budget and the exact end boundary is checked' (
+        $longAfter.ready -and (Get-Item -LiteralPath $launchOverride).Length -gt 32768 -and
+        -not $oneByteShort.launch.instructionBudget.fits)
+    Write-Text $launchOverride $cleanOverride
 
     $launchSkill = Join-Path $work 'examples/skills/协作/meeting-actions/SKILL.md'
     $launchSkillBytes = [IO.File]::ReadAllBytes($launchSkill)
