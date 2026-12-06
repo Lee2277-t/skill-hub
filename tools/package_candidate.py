@@ -44,7 +44,11 @@ def verify_engine(engine, extracted, baselines, temp):
         command = [engine, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(extracted / f"tests/{suite}.ps1")]
         if suite in baselines:
             command += ["-PreviousScript", str(baselines[suite])]
-        result = subprocess.run(command, cwd=extracted, env=env, capture_output=True, timeout=360)
+        try:
+            result = subprocess.run(command, cwd=extracted, env=env, capture_output=True, timeout=600)
+        except subprocess.TimeoutExpired as error:
+            partial = decoder((error.stdout or b"") + (error.stderr or b""))
+            raise RuntimeError(f"{engine} {suite} timed out after {error.timeout} seconds\n{partial[-4000:]}") from error
         output = decoder(result.stdout + result.stderr)
         summary = re.search(pattern, output)
         if result.returncode or not summary:

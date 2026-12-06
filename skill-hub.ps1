@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.27.1'
+$script:Version = '1.28.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -122,11 +122,15 @@ try {
     $script:Hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Hub)
     $script:IndexPath = Join-Path $script:Hub 'index.json'
 
+    $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+    $codexHomePath = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
     # 客户端 skills 目录
     $script:ClientDirs = @{}
     $clientMap = if ($script:Config -and $script:Config.clients) { $script:Config.clients } else {
         [pscustomobject]@{
-            codex = '~/.codex/skills'; qoder = '~/.qoder-cn/skills'
+            codex = Join-Path $codexHomePath 'skills'
+            dsh = Join-Path $dshHomePath 'skills'
+            qoder = '~/.qoder-cn/skills'
             workbuddy = '~/.workbuddy/skills'; claude = '~/.claude/skills'
             agents = '~/.agents/skills'
         }
@@ -150,8 +154,6 @@ try {
             $script:InstructionTargets += @{ Label = $x.label; Path = (Expand-PathTemplate $x.path) }
         }
     } else {
-        $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
-        $codexHomePath = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
         $script:InstructionTargets = @(
             @{ Label = 'DSH 全局'; Path = (Join-Path $dshHomePath 'AGENTS.md') }
             @{ Label = 'Codex 全局'; Path = (Join-Path $codexHomePath 'AGENTS.md') }
@@ -856,8 +858,8 @@ function Invoke-Sync {
             }
             if ($DryRun) { $created++; continue }
             try {
-                & cmd /c mklink /J "$target" "$($pairs[$name])" 2>&1 | Out-Null
-                if ($LASTEXITCODE -eq 0) { $created++ } else { $conflict++ }
+                New-Item -ItemType Junction -Path $target -Target $pairs[$name] -ErrorAction Stop | Out-Null
+                $created++
             } catch { $conflict++ }
         }
 
@@ -2492,7 +2494,7 @@ skill-hub v$script:Version
 
 参数
   -Root <路径>      技能库根目录（默认 ~/.skills）
-  -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
+  -Clients <列表>   要同步的客户端（codex,dsh,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
   -InstructionBudgetBytes <n>  项目安装和 -Launch 的 Codex 启动说明字节上限（默认 32768）
   -ShareReport      输出适合分享的只读 -Launch JSON 摘要

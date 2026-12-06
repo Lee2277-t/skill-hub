@@ -170,6 +170,8 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 
 不建配置文件时，默认从 `~/.skills` 扫描，在 `~/.skill-hub` 保存索引。重建索引时会先生成完整快照，再替换索引文件，以便并行检索继续使用完整快照。默认启动规则目标为 `CODEX_HOME` 和 `DSH_HOME` 下的 `AGENTS.md`，未设置相应变量时分别使用 `~/.codex` 和 `~/.dsh`。
 
+在 PowerShell 中可用 `.\skill-hub.ps1 sync -Clients codex,dsh` 将路由器同步到两个客户端的 `skills` 子目录。默认使用与 `install` 相同的 `CODEX_HOME` 和 `DSH_HOME`。配置了 `clients` 时，按其中的路径同步。
+
 ## 关于目录结构
 
 ```

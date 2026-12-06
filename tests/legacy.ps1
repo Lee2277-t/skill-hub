@@ -69,6 +69,29 @@ try {
     Assert-Legacy 'Updating legacy guidance repeatedly preserves bytes and discovers the sample skill' (
         ((Get-FileHash -LiteralPath @($override, $dsh)).Hash -join ',') -ceq $beforeRepeat -and
         (Invoke-Package $new @('find', '会议纪要', '-Json') | ConvertFrom-Json).skills[0].name -eq 'meeting-actions')
+    $savedProfile = $env:USERPROFILE
+    $savedCodexHome = $env:CODEX_HOME
+    $savedDshHome = $env:DSH_HOME
+    try {
+        $env:USERPROFILE = Join-Path $work 'default profile'
+        $env:CODEX_HOME = Join-Path $work 'custom Codex home'
+        $env:DSH_HOME = Join-Path $work 'custom DSH home'
+        Invoke-Package $new @('sync', '-Clients', 'codex') | Out-Null
+        Invoke-Package $new @('sync', '-Clients', 'dsh') | Out-Null
+        $codexLink = Get-Item -LiteralPath (Join-Path $env:CODEX_HOME 'skills/skill-hub')
+        $dshLink = Get-Item -LiteralPath (Join-Path $env:DSH_HOME 'skills/skill-hub')
+        $router = Join-Path $work 'shared index/skill-hub'
+        Assert-Legacy 'Codex and DSH router junctions follow their custom client homes' (
+            $codexLink.LinkType -eq 'Junction' -and @($codexLink.Target) -contains $router -and
+            $dshLink.LinkType -eq 'Junction' -and @($dshLink.Target) -contains $router -and
+            -not (Test-Path -LiteralPath $env:USERPROFILE))
+        [IO.Directory]::Delete($codexLink.FullName, $false)
+        [IO.Directory]::Delete($dshLink.FullName, $false)
+    } finally {
+        $env:USERPROFILE = $savedProfile
+        $env:CODEX_HOME = $savedCodexHome
+        $env:DSH_HOME = $savedDshHome
+    }
     Write-Host "Passed $script:checks legacy checks."
 } finally {
     $item = Get-Item -LiteralPath $work -Force -ErrorAction SilentlyContinue
