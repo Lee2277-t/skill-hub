@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.28.2'
+$script:Version = '1.28.3'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -861,7 +861,7 @@ function Invoke-Sync {
             }
             if ($DryRun) { $created++; continue }
             try {
-                New-Item -ItemType Junction -Path $target -Target $pairs[$name] -ErrorAction Stop | Out-Null
+                New-SkillJunction $target $pairs[$name]
                 $created++
             } catch { $conflict++ }
         }
@@ -1140,7 +1140,7 @@ function Connect-ProjectSkillLinks {
         if ($DryRun) { $link.action = 'planned'; continue }
         try {
             [IO.Directory]::CreateDirectory($Destination) | Out-Null
-            [void](New-Item -ItemType Junction -Path $link.path -Target $link.source -ErrorAction Stop)
+            New-SkillJunction $link.path $link.source
             try {
                 Add-RepairJournalEntry @{ kind = 'project-link'; path = $link.path; source = $link.source; directory = $Destination }
             } catch {
@@ -1164,6 +1164,15 @@ function Test-ProjectJunction {
     param([string]$Path, [string]$Target)
     $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     return ($item.LinkType -eq 'Junction' -and @($item.Target) -contains $Target)
+}
+
+function New-SkillJunction {
+    param([string]$Path, [string]$Target)
+    # Windows PowerShell expands wildcards in the junction target; PowerShell 7 uses it literally.
+    if ($PSVersionTable.PSVersion.Major -lt 6) {
+        $Target = [System.Management.Automation.WildcardPattern]::Escape($Target)
+    }
+    [void](New-Item -ItemType Junction -Path $Path -Target $Target -ErrorAction Stop)
 }
 
 function Set-ProjectRelocationPlan {
@@ -1202,7 +1211,7 @@ function Move-ProjectSkillLinks {
                 kind = 'project-relink'; path = $link.path; directory = $Destination
                 source = $link.source; previousSource = $link.actualSource; backup = $backup
             }
-            [void](New-Item -ItemType Junction -Path $staged -Target $link.source -ErrorAction Stop)
+            New-SkillJunction $staged $link.source
             if (-not (Test-ProjectJunction $link.path $link.actualSource)) { throw '当前联接已变更，请重新体检。' }
             [IO.Directory]::Move($link.path, $backup)
             try { [IO.Directory]::Move($staged, $link.path) }

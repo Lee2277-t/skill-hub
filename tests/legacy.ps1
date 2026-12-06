@@ -74,24 +74,26 @@ try {
     $savedDshHome = $env:DSH_HOME
     try {
         $env:USERPROFILE = Join-Path $work 'default profile'
-        $env:CODEX_HOME = Join-Path $work 'custom Codex home'
-        $env:DSH_HOME = Join-Path $work 'custom DSH home'
+        $env:CODEX_HOME = Join-Path $work 'custom Codex [dev] home'
+        $env:DSH_HOME = Join-Path $work "custom DSH team's home"
+        $currentHub = Join-Path $work 'current index [fixture]'
+        Invoke-Package $new @('index', '-Hub', $currentHub) | Out-Null
         $secondLibrary = Join-Path $work 'different skill library'
         [IO.Directory]::CreateDirectory($secondLibrary) | Out-Null
         $ErrorActionPreference = 'Continue'
         try {
-            $badSync = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -All -Check -Root $secondLibrary 2>&1
+            $badSync = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -All -Check -Root $secondLibrary -Hub $currentHub 2>&1
             $badExit = $LASTEXITCODE
         } finally { $ErrorActionPreference = 'Stop' }
         Assert-Legacy 'Global sync rejects an index from a different skill library before making junctions' (
             $badExit -eq 1 -and ($badSync -join [Environment]::NewLine) -match 'different skill root' -and
             -not (Test-Path -LiteralPath (Join-Path $env:DSH_HOME 'skills')) -and
-            -not (Test-Path -LiteralPath (Join-Path $work 'shared index/skill-hub')))
-        Invoke-Package $new @('sync', '-Clients', 'codex', '-Check') | Out-Null
-        Invoke-Package $new @('sync', '-Clients', 'dsh', '-Check') | Out-Null
+            -not (Test-Path -LiteralPath (Join-Path $currentHub 'skill-hub')))
+        Invoke-Package $new @('sync', '-Clients', 'codex', '-Check', '-Hub', $currentHub) | Out-Null
+        Invoke-Package $new @('sync', '-Clients', 'dsh', '-Check', '-Hub', $currentHub) | Out-Null
         $codexLink = Get-Item -LiteralPath (Join-Path $env:CODEX_HOME 'skills/skill-hub')
         $dshLink = Get-Item -LiteralPath (Join-Path $env:DSH_HOME 'skills/skill-hub')
-        $router = Join-Path $work 'shared index/skill-hub'
+        $router = Join-Path $currentHub 'skill-hub'
         Assert-Legacy 'Codex and DSH router junctions follow their custom client homes' (
             $codexLink.LinkType -eq 'Junction' -and @($codexLink.Target) -contains $router -and
             $dshLink.LinkType -eq 'Junction' -and @($dshLink.Target) -contains $router -and
@@ -102,7 +104,7 @@ try {
         $previousRouter = Join-Path $work 'previous DSH router'
         [IO.Directory]::CreateDirectory($previousRouter) | Out-Null
         New-Item -ItemType Junction -Path $dshLink.FullName -Target $previousRouter | Out-Null
-        $syncPreview = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -DryRun -Check
+        $syncPreview = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -DryRun -Check -Hub $currentHub
         $previewExit = $LASTEXITCODE
         $oldJunction = Get-Item -LiteralPath $dshLink.FullName -Force
         Assert-Legacy 'Sync preflight reports a junction to a different source and preserves it' (
