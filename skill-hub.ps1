@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.27.0'
+$script:Version = '1.27.1'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -519,6 +519,12 @@ function Read-RouteRules {
     if ($policy.schema -cne 'skill-hub.routes.v1' -or $policy.rules -isnot [array] -or -not $policy.rules.Count) {
         throw 'Expected a skill-hub.routes.v1 document with a nonempty rules array.'
     }
+    $skillsById = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::InvariantCulture)
+    foreach ($entry in $Index.skills) {
+        if ($entry.dir -isnot [string]) { continue }
+        if ($skillsById.ContainsKey($entry.dir)) { $skillsById[$entry.dir] = $null }
+        else { $skillsById.Add($entry.dir, $entry) }
+    }
     $seen = @{}
     foreach ($rule in $policy.rules) {
         $unknown = @($rule.PSObject.Properties.Name | Where-Object { $_ -notin @('id', 'any', 'exclude') })
@@ -530,9 +536,11 @@ function Read-RouteRules {
         if ($seen.ContainsKey($id)) { throw "Duplicate route rule: $id" }
         $seen[$id] = $true
         $directory = if ($id -ceq '.') { '' } else { $id }
-        $skill = @($Index.skills | Where-Object dir -CEQ $directory)
-        if ($skill.Count -ne 1) { throw "Route id does not identify one indexed skill: $id" }
-        if ($skill[0].hash -isnot [string] -or $skill[0].hash -notmatch '\A[a-f0-9]{64}\z') {
+        $skill = $null
+        if (-not $skillsById.TryGetValue($directory, [ref]$skill) -or $null -eq $skill) {
+            throw "Route id does not identify one indexed skill: $id"
+        }
+        if ($skill.hash -isnot [string] -or $skill.hash -notmatch '\A[a-f0-9]{64}\z') {
             throw "Indexed skill is missing a valid SHA-256 digest: $id"
         }
         $vetoes = if ($null -eq $rule.exclude) { @() } else { $rule.exclude }
@@ -540,7 +548,7 @@ function Read-RouteRules {
             if ($phrase -isnot [string] -or $phrase.Trim().Length -lt 2) { throw "Route phrases must have at least two characters: $id" }
         }
         [pscustomobject]@{
-            id = $id; skill = $skill[0]; any = $rule.any; exclude = $vetoes
+            id = $id; skill = $skill; any = $rule.any; exclude = $vetoes
             matchAny = @(ConvertTo-RoutePhrases $rule.any); matchExclude = @(ConvertTo-RoutePhrases $vetoes)
         }
     }

@@ -621,6 +621,14 @@ try {
     Assert-Test 'Wrapped task text preserves both multiword triggers and exclusions' (
         $wrappedTrigger.selected.id -ceq '协作\meeting-actions' -and $wrappedTrigger.selected.matched -ccontains 'meeting action items' -and
         $wrappedExclusion.selected.id -ceq '发布\release-checklist' -and $wrappedExclusion.excluded[0].excludedBy -ccontains 'technical only')
+    $ambiguousIndex = [IO.File]::ReadAllText($indexPath) | ConvertFrom-Json
+    $duplicateId = $ambiguousIndex.skills | Where-Object dir -ceq $wrappedTrigger.selected.id
+    $ambiguousIndex.skills = @($ambiguousIndex.skills) + $duplicateId
+    $ambiguousHub = Join-Path $work 'duplicate indexed ID'
+    Write-Text (Join-Path $ambiguousHub 'index.json') (ConvertTo-Json -InputObject $ambiguousIndex -Depth 8)
+    $duplicateRoute = Run-Hub -Arguments @('route', '会后待办', '-Hub', $ambiguousHub) -ExitCode 1
+    Assert-Test 'A repeated skill ID in an index cannot be silently selected by a rule' (
+        $duplicateRoute -match 'does not identify one indexed skill')
     $requests = @(
         @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
         @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
