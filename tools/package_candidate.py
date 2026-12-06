@@ -87,7 +87,7 @@ def package(revision, output):
         raise ValueError("The selected commit has no supported Skill Hub version.")
     label = f"skill-hub-v{match.group(1)}"
     baseline_commits = {
-        check: (REPO / f"tests/{check}-baseline.txt").read_text(encoding="ascii").strip()
+        check: git("show", f"{commit}:tests/{check}-baseline.txt").decode("ascii").strip()
         for check in ("upgrade", "legacy")
     }
 

@@ -302,7 +302,7 @@ GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本�
 
 GitHub Actions 还会验收从公开版 v1.0.0 更新 Codex、DSH 启动文件，以及从 v1.3.0 迁移和回滚项目。用例先运行对应旧脚本安装，再用当前版本检查结果。
 
-维护者可以用 Python 在带 Git 历史的 Windows 克隆里生成候选包。脚本默认使用当前提交，也可用 `--revision` 选择指定提交；只有提交中的文件进入 ZIP。它会重复归档校验 ZIP 字节，从 ZIP 解压运行双 PowerShell 回归和跨版本升级，再写入 ZIP、SHA-256 和验收记录。已有内容不同的 ZIP 或校验值会在回归前报错，便于保留旧产物并另选输出目录。
+维护者可以用 Python 在带 Git 历史的 Windows 克隆里生成候选包。脚本默认使用当前提交，也可用 `--revision` 选择指定提交。ZIP 内容和回归使用的升级基线都取自所选提交。它会重复归档校验 ZIP 字节，从 ZIP 解压运行双 PowerShell 回归和跨版本升级，再写入 ZIP、SHA-256 和验收记录。已有内容不同的 ZIP 或校验值会在回归前报错，便于保留旧产物并另选输出目录。
 
 ```powershell
 python tools/package_candidate.py --output 'C:\path\to\candidate'
