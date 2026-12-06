@@ -48,7 +48,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 同名的索引条目、路径失效的技能以及不符合客户端命名规则的技能会跳过。项目里已有同名文件或目录时会保留。目录联接直接指向本机技能库；分享项目时只提交自己确认可以公开的文件。默认 `install` 仍使用 `instructionTargets` 定义的入口。
 
-如果项目启动文件中 Skill Hub 标记块的末尾超过 Codex 默认的 32 KiB，安装和预演都会报错，保留团队文件和技能目录。团队使用自定义的 `project_doc_max_bytes` 时，可以给项目安装传入相同的 `-InstructionBudgetBytes`。
+如果从 Git 根目录加载的说明和当前 Skill Hub 标记块合计超过 Codex 默认的 32 KiB，安装和预演都会报错，保留团队文件和技能目录。团队使用自定义的 `project_doc_max_bytes` 时，可以给项目安装传入相同的 `-InstructionBudgetBytes`。
 
 项目安装和项目体检要求索引记录的技能库位置与 `-Root` 或配置中的 `skillsRoot` 一致。切换技能库时先用新路径运行 `index`，再安装或修复项目联接。
 
@@ -72,13 +72,13 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 .\skill-hub.ps1 doctor -Project 'C:\path\to\project' -Launch -Cases examples/routing-cases.demo.json -Check -Json
 ```
 
-`-Launch` 检查指定项目目录下实际选用的 `AGENTS.override.md` 或 `AGENTS.md`，区分缺少标记块、安装路径或配置已变更、以及格式无法安全处理。如果配置了路由，也验证规则中的每个技能能否按索引的 SHA-256 读取。`-Check` 在项目就绪时返回 `0`，否则返回 `1`。该报告可用于升级后的 CI，也可以在模型服务离线时运行。
+`-Launch` 检查指定项目目录下实际选用的 `AGENTS.override.md` 或 `AGENTS.md`，区分缺少标记块、安装路径或配置已变更、以及格式无法安全处理。Codex 的项目级覆盖文件即使为空也会占据该目录的说明入口。如果配置了路由，也验证规则中的每个技能能否按索引的 SHA-256 读取。`-Check` 在项目就绪时返回 `0`，否则返回 `1`。该报告可用于升级后的 CI，也可以在模型服务离线时运行。
 
 `-Fix` 可刷新有效启动文件中的 Skill Hub 标记块，保留团队文本、换行、UTF-8 BOM 和此前版本的备份。路由无效、技能校验失败或标记已经损坏时，保留该启动文件，并在报告里给出原因。检查范围是所指定的项目目录、技能联接和当前 Skill Hub 配置。子目录覆盖、客户端配置和模型有没有实际调用工具，按下方真实新会话流程单独验收。
 
 JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `ready`。无法使用索引时，项目体检保留可解析的报告，暂不修复联接或启动文件。用 `-Cases` 加入和 `route-check` 相同的用例文件，就能在一份报告里检查同一份索引、启动说明、技能校验和任务预期。失败用例会列出预期和实际的候选技能。启用 `-Cases` 后，失败或不可运行的用例会拦住当次 `-Fix`，待用例通过后再写入变更。
 
-`launch.instructionBudget` 会计算从文件开头到 Skill Hub 标记块末尾的 UTF-8 字节数，默认用 Codex 的 32 KiB 上限。超过上限时，体检会标记未就绪，保留团队文件。使用自定义 `project_doc_max_bytes` 时，可以用 `-InstructionBudgetBytes` 传入同一上限。这项检查只计指定目录下的文件，其他目录或全局说明仍要按真实会话核验。[Codex 启动文件说明](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
+`launch.instructionBudget` 的 `blockEndBytes` 是当前文件从开头到 Skill Hub 标记块末尾的 UTF-8 字节数，`ancestorBytes` 是从最近的 Git 根目录到当前目录之前生效的说明文件字节数。两者合计默认使用 Codex 的 32 KiB 上限。超过上限时，体检会标记未就绪，保留团队文件。使用自定义 `project_doc_max_bytes` 时，用 `-InstructionBudgetBytes` 传入同一上限。自定义项目根标记、备用说明文件名和客户端加载结果可用真实会话核验。[Codex 项目说明加载代码](https://github.com/openai/codex/blob/main/codex-rs/core/src/agents_md.rs)
 
 需要把结果发到问题单时，用 `doctor -Project <项目目录> -Launch -ShareReport -Check`。它输出只读 JSON 摘要，保留就绪状态、失败阶段和数量，省略本机路径、技能 ID、任务案例名和异常原文。如果配置文件在项目检查前就读失败，仍会输出 `configuration-error`。要定位具体文件，使用完整的本地 `-Json` 报告。
 

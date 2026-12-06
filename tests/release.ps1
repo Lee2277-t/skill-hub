@@ -180,6 +180,24 @@ try {
     Assert-Test 'Initial install checks the Codex budget before writing rules or links and accepts a larger shared limit' (
         $preserved -and $largeLaunch.ready -and $largeLaunch.launch.instructionBudget.blockEndBytes -gt 32768 -and
         [IO.File]::ReadAllText($largeGuide).StartsWith($teamInstructions))
+    $nestedRepo = Join-Path $work 'nested instruction fixture'
+    [IO.Directory]::CreateDirectory((Join-Path $nestedRepo '.git')) | Out-Null
+    $parentGuide = Join-Path $nestedRepo 'AGENTS.override.md'
+    Write-Text (Join-Path $nestedRepo 'AGENTS.md') $teamInstructions
+    Write-Text $parentGuide $teamInstructions
+    $nestedProject = Join-Path $nestedRepo 'service'
+    [IO.Directory]::CreateDirectory($nestedProject) | Out-Null
+    Run-Hub -Arguments @('install', '-Project', $nestedProject) -ExitCode 1 | Out-Null
+    $nestedPreserved = @(Get-ChildItem -LiteralPath $nestedProject -Force).Count -eq 0
+    Run-Hub @('install', '-Project', $nestedProject, '-InstructionBudgetBytes', '65536') | Out-Null
+    $nestedArgs = @('doctor', '-Project', $nestedProject, '-Launch', '-Check', '-Json')
+    $nestedLimit = Run-Hub -Arguments $nestedArgs -ExitCode 1 | ConvertFrom-Json
+    Write-Text $parentGuide ''
+    $emptyParent = Run-Hub $nestedArgs | ConvertFrom-Json
+    Assert-Test 'Ancestor instructions share the project budget and an empty ancestor override suppresses its base file' (
+        $nestedPreserved -and $nestedLimit.launch.instructionBudget.blockEndBytes -lt 32768 -and
+        $nestedLimit.launch.instructionBudget.ancestorBytes -eq 36000 -and -not $nestedLimit.ready -and
+        $emptyParent.ready -and $emptyParent.launch.instructionBudget.ancestorBytes -eq 0)
     $launchProject = Join-Path $work '启动验收项目'
     [IO.Directory]::CreateDirectory($launchProject) | Out-Null
     $otherLibrary = Join-Path $work 'another library'
@@ -194,6 +212,11 @@ try {
     $launchOverride = Join-Path $launchProject 'AGENTS.override.md'
     $baseHash = (Get-FileHash -LiteralPath $launchBase).Hash
     $launchArgs = @('doctor', '-Project', $launchProject, '-Launch', '-Json')
+    Write-Text $launchOverride ' '
+    $blankOverride = Run-Hub -Arguments ($launchArgs + '-Check') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Whitespace in a project override still shadows the already installed base guide' (
+        $blankOverride.launch.path -ceq $launchOverride -and $blankOverride.launch.status -eq 'missing-block' -and
+        [IO.File]::ReadAllText($launchOverride) -ceq ' ' -and (Get-FileHash -LiteralPath $launchBase).Hash -ceq $baseHash)
     $badHub = Join-Path $work 'invalid index fixture'
     $absentIndex = Run-Hub -Arguments ($launchArgs + @('-Hub', $badHub, '-Fix', '-Check')) -ExitCode 1 | ConvertFrom-Json
     $badIndexPath = Join-Path $badHub 'index.json'

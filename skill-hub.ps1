@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.21.1'
+$script:Version = '1.22.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -989,18 +989,39 @@ function Write-InstructionBlock {
 }
 
 function Get-EffectiveInstructionPath {
-    param([string]$Path)
+    param([string]$Path, [switch]$ProjectScope)
 
     if ((Split-Path -Leaf $Path) -ieq 'AGENTS.md') {
         $override = Join-Path (Split-Path -Parent $Path) 'AGENTS.override.md'
         $item = Get-Item -LiteralPath $override -Force -ErrorAction SilentlyContinue
         if ($item -and -not $item.PSIsContainer -and
-            (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            ($ProjectScope -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
             ($item.Length -gt 0 -and -not [string]::IsNullOrWhiteSpace([IO.File]::ReadAllText($override))))) {
             return $override
         }
     }
     return $Path
+}
+
+function Get-AncestorInstructionBytes {
+    param([string]$ProjectPath)
+
+    $directory = Get-Item -LiteralPath $ProjectPath
+    $ancestors = @(while ($directory -and -not (Test-Path -LiteralPath (Join-Path $directory.FullName '.git'))) {
+        $directory = $directory.Parent
+        if ($directory) { $directory.FullName }
+    })
+    if (-not $directory) { return 0 }
+
+    $bytes = 0L
+    foreach ($ancestor in $ancestors) {
+        $path = Get-EffectiveInstructionPath (Join-Path $ancestor 'AGENTS.md') -ProjectScope
+        if (Test-Path -LiteralPath $path -PathType Leaf) {
+            $stream = [IO.File]::OpenRead($path)
+            try { $bytes += $stream.Length } finally { $stream.Dispose() }
+        }
+    }
+    return $bytes
 }
 
 function Get-ProjectSkillDirectory {
@@ -1189,7 +1210,7 @@ function Get-ProjectLaunchReport {
         caseCheck = $null
         skillLock = $null
         configuredLocks = [pscustomobject]@{ status = 'disabled'; checked = 0; failures = @() }
-        instructionBudget = [pscustomobject]@{ limitBytes = $InstructionBudgetBytes; blockEndBytes = $null; fits = $null }
+        instructionBudget = [pscustomobject]@{ limitBytes = $InstructionBudgetBytes; ancestorBytes = $null; blockEndBytes = $null; fits = $null }
     }
     if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
     elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
@@ -1251,12 +1272,13 @@ function Get-ProjectLaunchReport {
         }
     }
     try {
-        $report.path = Get-EffectiveInstructionPath $report.path
+        $report.path = Get-EffectiveInstructionPath $report.path -ProjectScope
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
+        $report.instructionBudget.ancestorBytes = Get-AncestorInstructionBytes $ProjectRoot
         $report.status = $plan.status
         $report.instructionBudget.blockEndBytes = $plan.blockEndBytes
-        $report.instructionBudget.fits = $plan.blockEndBytes -le $InstructionBudgetBytes
+        $report.instructionBudget.fits = ($plan.blockEndBytes + $report.instructionBudget.ancestorBytes) -le $InstructionBudgetBytes
         if ($Fix -and $plan.status -cne 'current' -and $report.routing.status -in @('disabled', 'ready') -and
             (-not $Cases -or $report.caseCheck.status -ceq 'passed') -and (-not $SkillLock -or $report.skillLock.status -ceq 'verified') -and
             $report.configuredLocks.status -in @('disabled','verified') -and $report.instructionBudget.fits) {
@@ -1349,7 +1371,8 @@ function Invoke-ProjectDoctor {
             if ($report.launch.action) { Write-Dim $report.launch.action }
             if ($report.launch.error) { Write-Bad $report.launch.error }
             if ($report.launch.instructionBudget.fits -eq $false) {
-                Write-Bad "启动块末尾位于 $($report.launch.instructionBudget.blockEndBytes) 字节，超过检查上限 $InstructionBudgetBytes 字节。"
+                $totalBytes = $report.launch.instructionBudget.ancestorBytes + $report.launch.instructionBudget.blockEndBytes
+                Write-Bad "父级说明和启动块末尾共占 $totalBytes 字节，超过检查上限 $InstructionBudgetBytes 字节。"
             }
             Write-Host "  [路由 $($report.launch.routing.status)] $($report.launch.routing.ruleCount)"
             foreach ($issue in $report.launch.routing.issues) { Write-Bad "$($issue.id) $($issue.error)" }
@@ -1395,11 +1418,12 @@ function Invoke-Install {
     }
     foreach ($target in $targets) {
         if (-not $target.Path) { Write-No "[$($target.Label)] 路径未配置"; continue }
-        $path = Get-EffectiveInstructionPath $target.Path
+        $path = Get-EffectiveInstructionPath $target.Path -ProjectScope:$native
         $plan = Get-InstructionBlock -FilePath $path -Block $block -Label $target.Label
         if ($native) {
-            if ($plan.blockEndBytes -gt $InstructionBudgetBytes) {
-                throw "启动块末尾位于 $($plan.blockEndBytes) 字节，超过安装上限 $InstructionBudgetBytes 字节：$path"
+            $totalBytes = (Get-AncestorInstructionBytes $projectRoot) + $plan.blockEndBytes
+            if ($totalBytes -gt $InstructionBudgetBytes) {
+                throw "父级说明和启动块末尾共占 $totalBytes 字节，超过安装上限 $InstructionBudgetBytes 字节：$path"
             }
             $links = @(Get-ProjectSkillLinks -Index $idx -Destination $destination)
             Connect-ProjectSkillLinks -Links $links -Destination $destination
