@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.24.0'
+$script:Version = '1.24.1'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1337,12 +1337,10 @@ function Invoke-ProjectDoctor {
     }
     $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
         ($SkillLock -and $launchReport.skillLock.status -cne 'verified') -or
-        ($Launch -and ($launchReport.configuredLocks.status -notin @('disabled', 'verified') -or
+        ($Launch -and ($launchReport.routing.status -notin @('disabled', 'ready') -or
+            $launchReport.configuredLocks.status -notin @('disabled', 'verified') -or
             $launchReport.instructionBudget.fits -eq $false))
-    $guideBlocked = $FromIndex -and $Launch -and (
-        $launchReport.routing.status -notin @('disabled', 'ready') -or
-        ($launchReport.status -cne 'current' -and $launchReport.action -cne 'planned')
-    )
+    $guideBlocked = $FromIndex -and $Launch -and $launchReport.status -cne 'current' -and $launchReport.action -cne 'planned'
     if ($index -and $Fix -and -not $validationFailed -and -not $guideBlocked) {
         if ($FromIndex) { Move-ProjectSkillLinks -Links $links -Destination $destination }
         Connect-ProjectSkillLinks -Links $links -Destination $destination
@@ -1353,7 +1351,7 @@ function Invoke-ProjectDoctor {
     if ($Launch) {
         $report.index = $indexCheck
         $report.launch = $launchReport
-        $launchFailure = ($report.launch.status -cne 'current' -or $report.launch.routing.status -notin @('disabled','ready') -or $validationFailed)
+        $launchFailure = $report.launch.status -cne 'current' -or $validationFailed
         $report.ready = (-not $launchFailure -and -not $projectErrors.Count -and
             -not @($links | Where-Object status -in @('duplicate-source', 'invalid-name')).Count)
     }
@@ -1409,6 +1407,9 @@ function Invoke-Install {
     $native = [bool]$Project
     $idx = if ($native) { Get-RouteIndex } else { Read-Index }
     if (-not $idx) { throw '请先运行 index。' }
+    if ($native -and ($script:RoutesPath -or ($script:Config -and $script:Config.routes))) {
+        $null = @(Read-RouteRules $idx)
+    }
     Write-H "安装启动规则（$($idx.skillCount) 个技能）"
     $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject:$native) + "`n" + '<!-- SKILL-HUB:END -->'
     $targets = $script:InstructionTargets

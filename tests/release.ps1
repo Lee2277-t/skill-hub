@@ -207,6 +207,13 @@ try {
     Assert-Test 'Project install and repair refuse an index from a different library before writing links or instructions' (
         $badInstall -match 'different skill root' -and $badRepair -match 'different skill root' -and
         @(Get-ChildItem -LiteralPath $launchProject -Force).Count -eq 0)
+    $brokenRoutes = Join-Path $work 'malformed first install routes.json'
+    Write-Text $brokenRoutes '{ malformed route fixture'
+    Run-Hub -Arguments @('install', '-Project', $launchProject, '-Routes', $brokenRoutes) -ExitCode 1 | Out-Null
+    $blockedInstallRepair = Run-Hub -Arguments @('doctor', '-Project', $launchProject, '-Launch', '-Fix', '-Routes', $brokenRoutes, '-Json') -ExitCode 1 | ConvertFrom-Json
+    Assert-Test 'Invalid routes prevent project install and launch repair from writing files or junctions' (
+        $blockedInstallRepair.launch.routing.status -eq 'invalid-rules' -and -not $blockedInstallRepair.ready -and
+        @(Get-ChildItem -LiteralPath $launchProject -Force).Count -eq 0)
     Run-Hub @('install', '-Project', $launchProject) | Out-Null
     $launchBase = Join-Path $launchProject 'AGENTS.md'
     $launchOverride = Join-Path $launchProject 'AGENTS.override.md'

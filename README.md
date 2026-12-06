@@ -52,6 +52,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 项目安装和项目体检要求索引记录的技能库位置与 `-Root` 或配置中的 `skillsRoot` 一致。切换技能库时先用新路径运行 `index`，再安装或修复项目联接。
 
+项目安装会先核对已配置的路由文件。文件打不开或规则无效时，安装以及带 `-Launch` 的项目修复会保留现有说明和联接。
+
 ### 维护项目联接
 
 ```powershell
