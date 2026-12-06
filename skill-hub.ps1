@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.21.0'
+$script:Version = '1.21.1'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1302,8 +1302,7 @@ function Invoke-ProjectDoctor {
         $indexCheck = $snapshot.check
         $index = $snapshot.data
     } else {
-        if (-not (Test-Path -LiteralPath $script:IndexPath -PathType Leaf)) { throw '索引不存在，请先运行 index。' }
-        $index = if ($FromIndex) { Get-RouteIndex } else { Read-IndexSnapshot }
+        $index = Get-RouteIndex
     }
     $destination = Get-ProjectSkillDirectory -ProjectPath $Project
     $links = @(if ($index) { Get-ProjectSkillLinks -Index $index -Destination $destination })
@@ -1383,10 +1382,10 @@ function Invoke-ProjectDoctor {
 }
 
 function Invoke-Install {
-    $idx = Read-Index
+    $native = [bool]$Project
+    $idx = if ($native) { Get-RouteIndex } else { Read-Index }
     if (-not $idx) { throw '请先运行 index。' }
     Write-H "安装启动规则（$($idx.skillCount) 个技能）"
-    $native = [bool]$Project
     $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject:$native) + "`n" + '<!-- SKILL-HUB:END -->'
     $targets = $script:InstructionTargets
     if ($native) {

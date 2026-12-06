@@ -50,6 +50,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 如果项目启动文件中 Skill Hub 标记块的末尾超过 Codex 默认的 32 KiB，安装和预演都会报错，保留团队文件和技能目录。团队使用自定义的 `project_doc_max_bytes` 时，可以给项目安装传入相同的 `-InstructionBudgetBytes`。
 
+项目安装和项目体检要求索引记录的技能库位置与 `-Root` 或配置中的 `skillsRoot` 一致。切换技能库时先用新路径运行 `index`，再安装或修复项目联接。
+
 ### 维护项目联接
 
 ```powershell

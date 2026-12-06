@@ -182,6 +182,13 @@ try {
         [IO.File]::ReadAllText($largeGuide).StartsWith($teamInstructions))
     $launchProject = Join-Path $work '启动验收项目'
     [IO.Directory]::CreateDirectory($launchProject) | Out-Null
+    $otherLibrary = Join-Path $work 'another library'
+    [IO.Directory]::CreateDirectory($otherLibrary) | Out-Null
+    $badInstall = Run-Hub -Arguments @('install', '-Project', $launchProject, '-Root', $otherLibrary) -ExitCode 1
+    $badRepair = Run-Hub -Arguments @('doctor', '-Project', $launchProject, '-Root', $otherLibrary, '-Fix', '-Check') -ExitCode 1
+    Assert-Test 'Project install and repair refuse an index from a different library before writing links or instructions' (
+        $badInstall -match 'different skill root' -and $badRepair -match 'different skill root' -and
+        @(Get-ChildItem -LiteralPath $launchProject -Force).Count -eq 0)
     Run-Hub @('install', '-Project', $launchProject) | Out-Null
     $launchBase = Join-Path $launchProject 'AGENTS.md'
     $launchOverride = Join-Path $launchProject 'AGENTS.override.md'
@@ -193,7 +200,7 @@ try {
     Write-Text $badIndexPath '{missing brace'
     $badIndexHash = (Get-FileHash -LiteralPath $badIndexPath).Hash
     $corruptIndex = Run-Hub -Arguments ($launchArgs + @('-Hub', $badHub, '-Fix')) -ExitCode 1 | ConvertFrom-Json
-    $wrongRoot = Run-Hub -Arguments ($launchArgs + @('-Root', (Join-Path $work 'another library'), '-Check')) -ExitCode 1 | ConvertFrom-Json
+    $wrongRoot = Run-Hub -Arguments ($launchArgs + @('-Root', $otherLibrary, '-Check')) -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Launch outputs structured index failures and leaves corrupt snapshots and launch files intact' (
         $absentIndex.index.status -eq 'missing' -and -not $absentIndex.ready -and $absentIndex.launch.routing.status -eq 'index-unavailable' -and
         $corruptIndex.index.status -eq 'invalid' -and -not $corruptIndex.launch.action -and
