@@ -35,6 +35,7 @@ param(
     [string]$Project = '',
     [string]$FromIndex = '',
     [switch]$Launch,
+    [switch]$ShareReport,
     [ValidateRange(0, 2147483647)][int]$InstructionBudgetBytes = 32768,
     [string]$Routes = '',
     [switch]$ReadMatch,
@@ -59,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.18.0'
+$script:Version = '1.19.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1244,6 +1245,28 @@ function Get-ProjectLaunchReport {
     return $report
 }
 
+function Get-ShareableLaunchReport {
+    param($Report)
+
+    $launch = $Report.launch
+    $linkCounts = [ordered]@{}
+    foreach ($group in ($Report.links | Group-Object status | Sort-Object Name)) { $linkCounts[$group.Name] = $group.Count }
+    [pscustomobject]@{
+        schema = 'skill-hub.launch-summary.v1'; version = $script:Version; ready = $Report.ready
+        index = $Report.index.status
+        links = $linkCounts
+        instructions = [pscustomobject]@{ file = Split-Path -Leaf $launch.path; status = $launch.status; budget = $launch.instructionBudget }
+        routing = [pscustomobject]@{ status = $launch.routing.status; rules = $launch.routing.ruleCount; issues = $launch.routing.issues.Count }
+        cases = if ($launch.caseCheck) {
+            [pscustomobject]@{ status = $launch.caseCheck.status; passed = $launch.caseCheck.passed; failed = $launch.caseCheck.failed }
+        } else { $null }
+        lock = if ($launch.skillLock) { $launch.skillLock.status } else { $null }
+        configuredLocks = [pscustomobject]@{
+            status = $launch.configuredLocks.status; checked = $launch.configuredLocks.checked; failures = $launch.configuredLocks.failures.Count
+        }
+    }
+}
+
 function Invoke-ProjectDoctor {
     if ($Launch -and ($Query -join ' ').Trim()) { throw '-Launch checks the whole project. Omit the skill filter.' }
     $indexCheck = $null
@@ -1285,7 +1308,9 @@ function Invoke-ProjectDoctor {
         $report.ready = (-not $launchFailure -and -not $projectErrors.Count -and
             -not @($links | Where-Object status -in @('duplicate-source', 'invalid-name')).Count)
     }
-    if ($Json) {
+    if ($ShareReport) {
+        Get-ShareableLaunchReport $report | ConvertTo-Json -Depth 6
+    } elseif ($Json) {
         ConvertTo-Json -InputObject ([pscustomobject]$report) -Depth 10
     } else {
         Write-H '项目技能联接'
@@ -2321,6 +2346,7 @@ skill-hub v$script:Version
   -Clients <列表>   要同步的客户端（codex,qoder,workbuddy,claude,agents）
   -Top <n>          find 返回条数
   -InstructionBudgetBytes <n>  -Launch 的 Codex 启动说明字节上限（默认 32768）
+  -ShareReport      输出适合分享的只读 -Launch JSON 摘要
   -Json             find/index/route-check/route-review/doctor/rollback 输出 JSON
   -Check            doctor 发现故障时返回退出码 1
   -DryRun           只演练
@@ -2404,7 +2430,14 @@ switch ($Command.ToLower()) {
         if (($FromIndex -or $Launch) -and -not $Project) { throw '-FromIndex and -Launch require -Project.' }
         if (($Cases -or $SkillLock) -and -not $Launch) { throw '-Cases and -SkillLock require -Project and -Launch.' }
         if ($PSBoundParameters.ContainsKey('InstructionBudgetBytes') -and -not $Launch) { throw '-InstructionBudgetBytes requires -Project and -Launch.' }
-        if ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
+        if ($ShareReport) {
+            if (-not $Project -or -not $Launch -or $Fix) { throw '-ShareReport requires -Project and -Launch and is read-only.' }
+            try { Invoke-ProjectDoctor }
+            catch {
+                ConvertTo-Json -InputObject @{ schema = 'skill-hub.launch-summary.v1'; version = $script:Version; ready = $false; result = 'inspection-error' }
+                exit 1
+            }
+        } elseif ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }
     }
     'rollback' { Invoke-Rollback }
     'mcp' {

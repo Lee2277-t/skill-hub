@@ -235,6 +235,17 @@ try {
         $badRead.launch.routing.issues[0].id -ceq '协作\meeting-actions' -and
         $badRules.launch.routing.status -eq 'invalid-rules' -and -not $badRules.launch.action -and
         [IO.File]::ReadAllText($launchOverride) -ceq $cleanOverride)
+    $publicReport = Run-Hub -Arguments ($launchArgs + @('-Routes', (Join-Path $work 'private-project-routes.json'), '-ShareReport', '-Check')) -ExitCode 1
+    $shared = $publicReport | ConvertFrom-Json
+    $brokenPublic = Run-Hub -Arguments @('doctor', '-Project', (Join-Path $work 'private-missing-project'),
+        '-Launch', '-ShareReport', '-Check') -ExitCode 1
+    $brokenSummary = $brokenPublic | ConvertFrom-Json
+    Assert-Test 'A shareable report keeps the gate result and omits paths, IDs, and raw exception messages' (
+        -not $shared.ready -and $shared.schema -ceq 'skill-hub.launch-summary.v1' -and
+        $shared.index -ceq 'ready' -and $shared.instructions.file -ceq 'AGENTS.override.md' -and
+        $shared.routing.status -ceq 'invalid-rules' -and $shared.routing.issues -eq 1 -and
+        $publicReport -notmatch 'private-project|meeting-actions|[^a-z][a-z]:[\\/]' -and
+        $brokenSummary.result -ceq 'inspection-error' -and $brokenPublic -notmatch 'private-missing-project')
     $withCases = $launchArgs + @('-Cases', (Join-Path $work 'examples/routing-cases.demo.json'), '-Check')
     $passingGate = Run-Hub $withCases | ConvertFrom-Json
     $launchRoutes = Join-Path $work 'examples/routes.demo.json'
