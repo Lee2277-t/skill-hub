@@ -76,6 +76,17 @@ try {
         $env:USERPROFILE = Join-Path $work 'default profile'
         $env:CODEX_HOME = Join-Path $work 'custom Codex home'
         $env:DSH_HOME = Join-Path $work 'custom DSH home'
+        $secondLibrary = Join-Path $work 'different skill library'
+        [IO.Directory]::CreateDirectory($secondLibrary) | Out-Null
+        $ErrorActionPreference = 'Continue'
+        try {
+            $badSync = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -All -Check -Root $secondLibrary 2>&1
+            $badExit = $LASTEXITCODE
+        } finally { $ErrorActionPreference = 'Stop' }
+        Assert-Legacy 'Global sync rejects an index from a different skill library before making junctions' (
+            $badExit -eq 1 -and ($badSync -join [Environment]::NewLine) -match 'different skill root' -and
+            -not (Test-Path -LiteralPath (Join-Path $env:DSH_HOME 'skills')) -and
+            -not (Test-Path -LiteralPath (Join-Path $work 'shared index/skill-hub')))
         Invoke-Package $new @('sync', '-Clients', 'codex', '-Check') | Out-Null
         Invoke-Package $new @('sync', '-Clients', 'dsh', '-Check') | Out-Null
         $codexLink = Get-Item -LiteralPath (Join-Path $env:CODEX_HOME 'skills/skill-hub')

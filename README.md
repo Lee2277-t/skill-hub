@@ -174,6 +174,8 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 
 加上 `-DryRun -Check` 可将同步预演用于 CI。索引缺失、客户端路径不可用，或现有入口指向不同来源时，预演会返回退出码 `1`。发生冲突时保留现有入口。
 
+同步要求索引记录的库目录与 `-Root` 或 `skillsRoot` 一致。切换库时，先为新目录建立索引，再同步路由器或全量技能。
+
 ## 关于目录结构
 
 ```

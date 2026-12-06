@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.28.1'
+$script:Version = '1.28.2'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -816,8 +816,7 @@ function Invoke-Sync {
 
       需要全量镜像时用 -All（会按 frontmatter 的 name 命名，冲突的跳过）。
     #>
-    $idx = Read-Index
-    if (-not $idx) { if ($Check) { exit 1 }; return }
+    $idx = Get-RouteIndex
 
     # 先生成路由器技能
     $routerDir = Join-Path $script:Hub 'skill-hub'
