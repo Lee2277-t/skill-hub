@@ -320,6 +320,8 @@ GitHub Actions 还会验收从公开版 v1.0.0 更新 Codex、DSH 启动文件�
 python tools/package_candidate.py --output 'C:\path\to\candidate'
 ```
 
+发布时可加 `--verify-codex` 并传入本机 `codex.exe` 的完整路径。构建会从同一份解压后的 ZIP 验证两种 PowerShell 下各四个客户端协议用例，通过后再写入候选包和含 ZIP 哈希的 `native-codex-verification.json`。这些用例使用本机测试服务，无需云端模型或账号。
+
 ## 许可
 
 AGPL-3.0-only。

@@ -21,6 +21,7 @@ SUITES = {
     "upgrade": r"Passed (\d+) upgrade checks\.",
     "legacy": r"Passed (\d+) legacy checks\.",
 }
+CODEX_CASES = ("meeting", "release", "ambiguous", "unrelated")
 
 
 def git(*args):
@@ -54,6 +55,25 @@ def verify_engine(engine, extracted, baselines, temp):
     return runs
 
 
+def verify_codex_engine(engine, extracted, codex):
+    cases = []
+    for name in CODEX_CASES:
+        command = [sys.executable, str(extracted / "tests/codex-loopback.py"),
+                   "--codex", str(codex), "--pwsh", engine, "--case", name]
+        if name == "release":
+            command.append("--split-calls")
+        result = subprocess.run(command, cwd=extracted, capture_output=True, timeout=180)
+        if result.returncode:
+            output = decoder(result.stdout + result.stderr)
+            raise RuntimeError(f"{engine} Codex {name} failed (exit {result.returncode})\n{output[-4000:]}")
+        evidence = json.loads(result.stdout)
+        if not evidence.get("ok") or evidence.get("case") != name:
+            raise RuntimeError(f"{engine} Codex {name} did not produce a passing case report.")
+        cases.append(evidence)
+    print(f"{engine} Codex: {len(cases)} local protocol cases passed", file=sys.stderr, flush=True)
+    return {"engine": engine, "cases": cases}
+
+
 def check_existing_artifacts(output, artifacts):
     for name, content in artifacts.items():
         target = output / name
@@ -79,7 +99,7 @@ def publish_local(output, artifacts):
                     raise
 
 
-def package(revision, output):
+def package(revision, output, codex=None):
     commit = git("rev-parse", "--verify", "--end-of-options", revision + "^{commit}").decode("ascii").strip()
     source = git("show", f"{commit}:skill-hub.ps1").decode("utf-8-sig")
     match = re.search(r"(?m)^\$script:Version = '([0-9]+\.[0-9]+\.[0-9]+)'$", source)
@@ -121,6 +141,13 @@ def package(revision, output):
         with ThreadPoolExecutor(max_workers=2) as pool:
             batches = pool.map(lambda engine: verify_engine(engine, extracted, baselines, temp), ENGINES)
             checks = [run for engine_runs in batches for run in engine_runs]
+            if codex:
+                native = {
+                    "commit": commit, "archiveSha256": digest,
+                    "clientVersion": decoder(subprocess.check_output([str(codex), "--version"], timeout=20)).strip(),
+                    "runs": list(pool.map(lambda engine: verify_codex_engine(engine, extracted, codex), ENGINES)),
+                }
+                artifacts["native-codex-verification.json"] = (json.dumps(native, indent=2) + "\n").encode("utf8")
         report = {"commit": commit, "baselines": baseline_commits, "sha256": digest, "tests": checks}
         artifacts["release-verification.json"] = (json.dumps(report, indent=2) + "\n").encode("utf8")
         publish_local(output, artifacts)
@@ -131,11 +158,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--revision", default="HEAD", help="Git commit or tag to archive")
     parser.add_argument("--output", required=True, type=Path, help="Output directory for this candidate")
+    parser.add_argument("--verify-codex", type=Path, metavar="CODEX_EXE",
+                        help="Also run the installed Codex CLI against the archived local protocol fixture")
     args = parser.parse_args()
     if os.name != "nt":
         parser.error("Candidate checks need Windows PowerShell and PowerShell 7 on Windows.")
+    codex = args.verify_codex.resolve() if args.verify_codex else None
+    if codex and (codex.suffix.lower() != ".exe" or not codex.is_file()):
+        parser.error("--verify-codex expects the path to an existing native Codex executable.")
     try:
-        report = package(args.revision, args.output.resolve())
+        report = package(args.revision, args.output.resolve(), codex)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(str(error), file=sys.stderr)
         return 1
