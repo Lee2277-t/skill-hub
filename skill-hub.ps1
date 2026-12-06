@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.24.2'
+$script:Version = '1.24.3'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1559,6 +1559,9 @@ function Get-DoctorReferences {
     $folder = Split-Path -Parent $Path
     $lineNumber = 0
     $fence = ''
+    # Match paired parentheses inside a bare Markdown destination without consuming the link's closing delimiter.
+    $bareDestination = '(?>(?:\\[^\s]|[^\s()\\<>]|(?<parenthesis>\()|(?<-parenthesis>\)))+)(?(parenthesis)(?!))'
+    $linkPattern = '\]\(\s*(?:<([^>]+)>|(' + $bareDestination + '))(?=\s|\))'
     foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
         $lineNumber++
         if ($line -match '^ {0,3}(`{3,}|~{3,})(.*)$') {
@@ -1573,7 +1576,7 @@ function Get-DoctorReferences {
         $plainLine = [regex]::Replace($line, $inlinePattern, '')
         $linkTargets = @{}
         $targets = @(
-            foreach ($link in [regex]::Matches($plainLine, '\]\(\s*(?:<([^>]+)>|([^\s)]+))(?=\s|\))')) {
+            foreach ($link in [regex]::Matches($plainLine, $linkPattern)) {
                 $value = if ($link.Groups[1].Success) { $link.Groups[1].Value } else { $link.Groups[2].Value }
                 $linkTargets[$value] = $true
                 $value
@@ -1585,7 +1588,8 @@ function Get-DoctorReferences {
             }
         )
         foreach ($target in ($targets | Sort-Object -Unique)) {
-            $relative = [uri]::UnescapeDataString(($target -split '[#?]', 2)[0])
+            $destination = if ($linkTargets.ContainsKey($target)) { $target -replace '\\([()])', '$1' } else { $target }
+            $relative = [uri]::UnescapeDataString(($destination -split '[#?]', 2)[0])
             if (-not $relative -or $relative -match '^([/\\~]|[A-Za-z][\w+.-]*:)' -or
                 $relative -match '[<>:"|*?${}]') { continue }
             if (-not (Test-Path -LiteralPath (Join-Path $folder $relative))) {

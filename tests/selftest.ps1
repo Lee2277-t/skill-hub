@@ -92,13 +92,15 @@ try {
     $longDesc = '此测试描述用于验证技能库体检，包括同名副本、链接、索引和文件引用等检查。这个技能仅供测试。'
     $body = @'
 [存在的文件](references/good%20file.md#heading)
-[遗失的文档](references/missing.md)
+[遗失的文档](references/missing(((v2))).md)
 运行 `scripts/missing.ps1`。
 命令示例 `scripts/run.ps1 --output ./example.md`。
 [在线链接](https://example.com/never.md)
 ```md
 [示例](references/example.md)
 ```
+[文件名含括号](references/guide(v2).md)
+[转义后的括号](references/guide\(v2\).md)
 '@
     New-Skill -Category '03-体检' -Name 'doctor-example' -Description $longDesc -Body $body
     New-Skill -Category '03-体检' -Name 'stale-example' -Description $longDesc
@@ -106,6 +108,7 @@ try {
     $refs = Join-Path $canonical 'references'
     New-Item -ItemType Directory -Path $refs | Out-Null
     New-Item -ItemType File -Path (Join-Path $refs 'good file.md') | Out-Null
+    New-Item -ItemType File -Path (Join-Path $refs 'guide(v2).md') | Out-Null
     $r = Invoke-Hub @('index')
     Test-That '体检夹具已进入索引' { $r.Code -eq 0 }
     Remove-Item -LiteralPath (Join-Path $skills '03-体检\stale-example\SKILL.md')
@@ -142,7 +145,7 @@ try {
         Test-That '识别真实的缺失引用，跳过已有文件、URL、命令与代码示例' {
             $references = @($report.issues | Where-Object code -eq 'missing-reference')
             $references.Count -eq 2 -and
-                @($references | Where-Object { $_.detail -eq 'references/missing.md' -and $_.line -eq 6 }).Count -eq 1 -and
+                @($references | Where-Object { $_.detail -eq 'references/missing(((v2))).md' -and $_.line -eq 6 }).Count -eq 1 -and
                 @($references | Where-Object { $_.detail -eq 'scripts/missing.ps1' -and $_.line -eq 7 }).Count -eq 1
         }
         $filtered = & $fixtureTool doctor 'doctor-example' -Clients 'test-a' -Json | ConvertFrom-Json
