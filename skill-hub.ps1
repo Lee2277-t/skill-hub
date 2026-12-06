@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.24.1'
+$script:Version = '1.24.2'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -185,7 +185,7 @@ function Get-Frontmatter {
     if (-not $lines.Count -or $lines[0].Trim() -ne '---') { return @{ Name = ''; Description = ''; Raw = $false } }
 
     $end = -1
-    for ($i = 1; $i -lt $lines.Count; $i++) { if ($lines[$i].Trim() -eq '---') { $end = $i; break } }
+    for ($i = 1; $i -lt $lines.Count; $i++) { if ($lines[$i] -match '^---[ \t]*$') { $end = $i; break } }
     if ($end -lt 0) { return @{ Name = ''; Description = ''; Raw = $false } }
 
     $name = ''
@@ -198,7 +198,7 @@ function Get-Frontmatter {
         if ($line -match '^(description|summary|when_to_use):\s*(.*)$') {
             if ($Matches[1] -eq 'description') { $hasDescription = $true } elseif ($hasDescription) { $i++; continue }
             $first = $Matches[2].Trim()
-            if ($first -eq '>' -or $first -eq '|' -or $first -eq '>-' -or $first -eq '|-') {
+            if ($first -match '^[>|](?:[1-9][+-]?|[+-][1-9]?)?(?:[ \t]+#.*)?$') {
                 # 块标量：收集后面缩进的行
                 $buf = @()
                 $i++

@@ -47,7 +47,7 @@ Write-Host "`n=== skill-hub 自测 ===" -ForegroundColor Cyan
 try {
     New-Skill -Category '01-办公' -Name 'ppt-master' -Description '生成可编辑的 PPTX 演示文稿'
     New-Skill -Category '02-开发' -Name 'code-review' -Description '审查代码改动，找逻辑错误与遗漏的边界情况'
-    New-Skill -Category '02-开发' -Name 'block-scalar' -Description ">`n  多行描述的第一行`n  第二行说明"
+    New-Skill -Category '02-开发' -Name 'block-scalar' -Description ">2- # 显式缩进和尾部处理`n  多行描述的第一行`n  ---`n  第二行说明"
     New-Skill -Category '_archive' -Name 'old-skill' -Description '应当被排除的存档技能'
 
     Write-Host "`n1. 索引" -ForegroundColor Cyan
@@ -59,8 +59,10 @@ try {
     Test-That '分类正确识别' { @($idx.skills | Where-Object { $_.category -eq '02-开发' }).Count -eq 2 }
 
     Write-Host "`n2. 块标量解析" -ForegroundColor Cyan
-    Test-That '多行 description 被完整解析' {
-        [bool](@($idx.skills) | Where-Object { $_.description -match '第二行说明' })
+    Test-That '带 YAML 指示符和缩进分隔线的多行 description 被完整解析' {
+        $entry = $idx.skills | Where-Object name -eq 'block-scalar'
+        $found = (Invoke-Hub @('find', '第二行说明', '-Json')).Output | ConvertFrom-Json
+        $entry.description -ceq '多行描述的第一行 --- 第二行说明' -and $found.skills[0].name -ceq 'block-scalar'
     }
 
     Write-Host "`n3. 检索" -ForegroundColor Cyan
