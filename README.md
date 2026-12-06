@@ -195,7 +195,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route '�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-check examples/routing-cases.demo.json -Root examples/skills -Hub .demo/index -Routes examples/routes.demo.json -Json
 ```
 
-命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文及全角英文。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
+命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文、全角英文和粘贴文本中的换行、多余空格及制表符。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
 
 配置了规则的 MCP 会公开 `route_task`。传入 `readMatched: true` 时，唯一命中会在同一次调用中校验 SHA-256，并在 `content` 返回正文。歧义或无匹配时，`content` 为 `null`。省略这个参数仍可只查看路由，随后把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。文件在索引后被改动时，读取会失败，重建索引后可复验。随包的 10 个用例涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
 

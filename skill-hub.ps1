@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.25.1'
+$script:Version = '1.25.2'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -484,10 +484,15 @@ function Invoke-Find {
     }
 }
 
+function Get-NormalizedRouteText {
+    param([string]$Text)
+    return $Text.Normalize([Text.NormalizationForm]::FormKC).Trim() -replace '\s+', ' '
+}
+
 function ConvertTo-RoutePhrases {
     param([string[]]$Phrases)
     foreach ($phrase in $Phrases) {
-        [pscustomobject]@{ text = $phrase; normalized = $phrase.Trim().Normalize([Text.NormalizationForm]::FormKC) }
+        [pscustomobject]@{ text = $phrase; normalized = (Get-NormalizedRouteText $phrase) }
     }
 }
 
@@ -536,7 +541,7 @@ function Find-RoutePhrases {
 function Get-RouteDecision {
     param([string]$Task, [object[]]$Rules)
     if (-not $Task.Trim() -or $Task.Length -gt 4096) { throw 'Task must be 1 to 4096 characters.' }
-    $text = $Task.Normalize([Text.NormalizationForm]::FormKC)
+    $text = Get-NormalizedRouteText $Task
     $eligible = [Collections.Generic.List[object]]::new()
     $excluded = [Collections.Generic.List[object]]::new()
     foreach ($rule in $Rules) {
@@ -683,7 +688,7 @@ function Invoke-RouteReview {
     $reviewed = [Collections.Generic.Dictionary[string, string]]::new([StringComparer]::OrdinalIgnoreCase)
     for ($i = 0; $i -lt $Cases.Count; $i++) {
         if ($checked.cases[$i].ok) {
-            $key = $Cases[$i].task.Trim().Normalize([Text.NormalizationForm]::FormKC)
+            $key = Get-NormalizedRouteText $Cases[$i].task
             $reviewed[$key] = $Cases[$i].name
         }
     }

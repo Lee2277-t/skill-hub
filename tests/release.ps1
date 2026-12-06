@@ -595,6 +595,11 @@ try {
     Assert-Test 'Terminal route and read returns no content if unknown or edited since the index' (
         $staleMatch -match 'changed after indexing' -and $staleMatch -notmatch 'modified after routing' -and
         $unknownMatch.status -ceq 'no-match' -and $null -eq $unknownMatch.content)
+    $wrappedTrigger = Run-Hub @('route', "Summarize meeting`n action   items") | ConvertFrom-Json
+    $wrappedExclusion = Run-Hub @('route', "发布检查 technical`tonly") | ConvertFrom-Json
+    Assert-Test 'Wrapped task text preserves both multiword triggers and exclusions' (
+        $wrappedTrigger.selected.id -ceq '协作\meeting-actions' -and $wrappedTrigger.selected.matched -ccontains 'meeting action items' -and
+        $wrappedExclusion.selected.id -ceq '发布\release-checklist' -and $wrappedExclusion.excluded[0].excludedBy -ccontains 'technical only')
     $requests = @(
         @{ jsonrpc = '2.0'; id = 0; method = 'initialize'; params = @{ protocolVersion = '2025-11-25' } }
         @{ jsonrpc = '2.0'; id = 1; method = 'tools/list' }
