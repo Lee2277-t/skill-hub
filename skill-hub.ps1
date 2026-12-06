@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.26.0'
+$script:Version = '1.27.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -1024,19 +1024,25 @@ function Get-EffectiveInstructionPath {
     return $Path
 }
 
-function Get-AncestorInstructionBytes {
+function Get-ProjectGitRoot {
     param([string]$ProjectPath)
 
     $directory = Get-Item -LiteralPath $ProjectPath
-    $ancestors = @(while ($directory -and -not (Test-Path -LiteralPath (Join-Path $directory.FullName '.git'))) {
+    while ($directory) {
+        if (Test-Path -LiteralPath (Join-Path $directory.FullName '.git')) { return $directory.FullName }
         $directory = $directory.Parent
-        if ($directory) { $directory.FullName }
-    })
-    if (-not $directory) { return 0 }
+    }
+    return $ProjectPath
+}
+
+function Get-AncestorInstructionBytes {
+    param([string]$ProjectPath, [string]$GitRoot)
 
     $bytes = 0L
-    foreach ($ancestor in $ancestors) {
-        $path = Get-EffectiveInstructionPath (Join-Path $ancestor 'AGENTS.md') -ProjectScope
+    $directory = Get-Item -LiteralPath $ProjectPath
+    while ($directory.FullName -ine $GitRoot) {
+        $directory = $directory.Parent
+        $path = Get-EffectiveInstructionPath (Join-Path $directory.FullName 'AGENTS.md') -ProjectScope
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             $stream = [IO.File]::OpenRead($path)
             try { $bytes += $stream.Length } finally { $stream.Dispose() }
@@ -1219,9 +1225,31 @@ function Write-ProjectSkillLinks {
     if ($script:RepairJournal) { Write-Dim "修复日志：$script:RepairJournal" }
 }
 
-function Get-ProjectLaunchReport {
-    param($Index, [string]$ProjectRoot)
+function Get-DshProjectDiscovery {
+    param([string]$ProjectPath, [string]$GitRoot, [object[]]$Links)
 
+    $shared = @{}
+    foreach ($link in $Links) { if ($link.source) { $shared[$link.name] = $link.source } }
+    $dshSkills = Join-Path $GitRoot '.dsh/skills'
+    $entries = if ($shared.Count) { Get-ChildItem -LiteralPath $dshSkills -Force -ErrorAction SilentlyContinue | Sort-Object Name }
+    $overrides = @(foreach ($item in $entries) {
+        $entry = if ($item.PSIsContainer) { Join-Path $item.FullName 'SKILL.md' }
+        elseif ($item.Extension -ceq '.md') { $item.FullName }
+        if (-not $entry -or -not (Test-Path -LiteralPath $entry -PathType Leaf)) { continue }
+        try { $metadata = Get-Frontmatter $entry } catch { continue }
+        if ($metadata.Name -cnotmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$' -or -not $metadata.HasDescription -or -not $metadata.Description) { continue }
+        $source = $shared[$metadata.Name]
+        if ($source -and -not ($item.PSIsContainer -and (Test-ProjectJunction $item.FullName $source))) {
+            [pscustomobject]@{ name = $metadata.Name; dshEntry = $entry; sharedSource = $source }
+        }
+    })
+    return [pscustomobject]@{ root = $GitRoot; usesAncestor = ($GitRoot -ine $ProjectPath); skillDirectory = $dshSkills; overrides = $overrides }
+}
+
+function Get-ProjectLaunchReport {
+    param($Index, [string]$ProjectRoot, [object[]]$Links)
+
+    $gitRoot = Get-ProjectGitRoot $ProjectRoot
     $report = [pscustomobject]@{
         path = Join-Path $ProjectRoot 'AGENTS.md'
         status = 'blocked'
@@ -1232,6 +1260,7 @@ function Get-ProjectLaunchReport {
         skillLock = $null
         configuredLocks = [pscustomobject]@{ status = 'disabled'; checked = 0; failures = @() }
         instructionBudget = [pscustomobject]@{ limitBytes = $InstructionBudgetBytes; ancestorBytes = $null; blockEndBytes = $null; fits = $null }
+        dshDiscovery = Get-DshProjectDiscovery $ProjectRoot $gitRoot $Links
     }
     if ($null -eq $Index) { $report.routing.status = 'index-unavailable' }
     elseif ($script:RoutesPath -or ($script:Config -and $script:Config.routes)) {
@@ -1296,7 +1325,7 @@ function Get-ProjectLaunchReport {
         $report.path = Get-EffectiveInstructionPath $report.path -ProjectScope
         $block = '<!-- SKILL-HUB:BEGIN -->' + "`n" + (Get-RouterInstructions -NativeProject) + "`n" + '<!-- SKILL-HUB:END -->'
         $plan = Get-InstructionBlock -FilePath $report.path -Block $block -Label '项目启动规则'
-        $report.instructionBudget.ancestorBytes = Get-AncestorInstructionBytes $ProjectRoot
+        $report.instructionBudget.ancestorBytes = Get-AncestorInstructionBytes $ProjectRoot $gitRoot
         $report.status = $plan.status
         $report.instructionBudget.blockEndBytes = $plan.blockEndBytes
         $report.instructionBudget.fits = ($plan.blockEndBytes + $report.instructionBudget.ancestorBytes) -le $InstructionBudgetBytes
@@ -1326,6 +1355,7 @@ function Get-ShareableLaunchReport {
         index = $Report.index.status
         links = $linkCounts
         instructions = [pscustomobject]@{ file = Split-Path -Leaf $launch.path; status = $launch.status; budget = $launch.instructionBudget }
+        dshDiscovery = [pscustomobject]@{ usesAncestor = $launch.dshDiscovery.usesAncestor; overrides = $launch.dshDiscovery.overrides.Count }
         routing = [pscustomobject]@{ status = $launch.routing.status; rules = $launch.routing.ruleCount; issues = $launch.routing.issues.Count }
         cases = if ($launch.caseCheck) {
             [pscustomobject]@{ status = $launch.caseCheck.status; passed = $launch.caseCheck.passed; failed = $launch.caseCheck.failed }
@@ -1353,7 +1383,7 @@ function Invoke-ProjectDoctor {
     if ($filter) { $links = @($links | Where-Object { $_.name.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0 }) }
     if ($index -and $FromIndex) { Set-ProjectRelocationPlan -Links $links -PreviousIndexPath $FromIndex }
     $launchReport = if ($Launch) {
-        Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination))
+        Get-ProjectLaunchReport -Index $index -ProjectRoot (Split-Path -Parent (Split-Path -Parent $destination)) -Links $links
     }
     $validationFailed = ($Cases -and $launchReport.caseCheck.status -cne 'passed') -or
         ($SkillLock -and $launchReport.skillLock.status -cne 'verified') -or
@@ -1392,6 +1422,12 @@ function Invoke-ProjectDoctor {
             if ($report.launch.instructionBudget.fits -eq $false) {
                 $totalBytes = $report.launch.instructionBudget.ancestorBytes + $report.launch.instructionBudget.blockEndBytes
                 Write-Bad "父级说明和启动块末尾共占 $totalBytes 字节，超过检查上限 $InstructionBudgetBytes 字节。"
+            }
+            if ($report.launch.dshDiscovery.usesAncestor) {
+                Write-No "DSH NEXT 使用 Git 根目录下的项目技能：$($report.launch.dshDiscovery.root)"
+            }
+            foreach ($override in $report.launch.dshDiscovery.overrides) {
+                Write-No "DSH NEXT 有优先级更高的同名入口 $($override.name)：$($override.dshEntry)"
             }
             Write-Host "  [路由 $($report.launch.routing.status)] $($report.launch.routing.ruleCount)"
             foreach ($issue in $report.launch.routing.issues) { Write-Bad "$($issue.id) $($issue.error)" }
@@ -1443,7 +1479,7 @@ function Invoke-Install {
         $path = Get-EffectiveInstructionPath $target.Path -ProjectScope:$native
         $plan = Get-InstructionBlock -FilePath $path -Block $block -Label $target.Label
         if ($native) {
-            $totalBytes = (Get-AncestorInstructionBytes $projectRoot) + $plan.blockEndBytes
+            $totalBytes = (Get-AncestorInstructionBytes $projectRoot (Get-ProjectGitRoot $projectRoot)) + $plan.blockEndBytes
             if ($totalBytes -gt $InstructionBudgetBytes) {
                 throw "父级说明和启动块末尾共占 $totalBytes 字节，超过安装上限 $InstructionBudgetBytes 字节：$path"
             }

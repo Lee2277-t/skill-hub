@@ -80,6 +80,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 doctor -
 
 JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `ready`。无法使用索引时，项目体检保留可解析的报告，暂不修复联接或启动文件。用 `-Cases` 加入和 `route-check` 相同的用例文件，就能在一份报告里检查同一份索引、启动说明、技能校验和任务预期。失败用例会列出预期和实际的候选技能。启用 `-Cases` 后，失败或不可运行的用例会拦住当次 `-Fix`，待用例通过后再写入变更。
 
+`launch.dshDiscovery` 按 DSH NEXT 默认的 Git 根目录寻找项目 `.dsh/skills`，并提示其中可能盖住共享联接的同名入口。它会读取入口声明的名称，因此改过文件名的入口也能识别。发现结果供只读核对。可分享摘要给出是否使用父级 Git 根目录及同名入口数量。[DSH NEXT 技能发现顺序](https://github.com/xue-ding-e/DSH-Next/blob/main/docs/subsystems/skills.md#local-discovery-priority)
+
 `launch.instructionBudget` 的 `blockEndBytes` 是当前文件从开头到 Skill Hub 标记块末尾的 UTF-8 字节数，`ancestorBytes` 是从最近的 Git 根目录到当前目录之前生效的说明文件字节数。两者合计默认使用 Codex 的 32 KiB 上限。超过上限时，体检会标记未就绪，保留团队文件。使用自定义 `project_doc_max_bytes` 时，用 `-InstructionBudgetBytes` 传入同一上限。自定义项目根标记、备用说明文件名和客户端加载结果可用真实会话核验。[Codex 项目说明加载代码](https://github.com/openai/codex/blob/main/codex-rs/core/src/agents_md.rs)
 
 需要把结果发到问题单时，用 `doctor -Project <项目目录> -Launch -ShareReport -Check`。它输出只读 JSON 摘要，保留就绪状态、失败阶段和数量，省略本机路径、技能 ID、任务案例名和异常原文。如果配置文件在项目检查前就读失败，仍会输出 `configuration-error`。要定位具体文件，使用完整的本地 `-Json` 报告。

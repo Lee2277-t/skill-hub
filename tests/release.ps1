@@ -205,7 +205,8 @@ try {
     Assert-Test 'Ancestor instructions share the project budget and an empty ancestor override suppresses its base file' (
         $nestedPreserved -and $nestedLimit.launch.instructionBudget.blockEndBytes -lt 32768 -and
         $nestedLimit.launch.instructionBudget.ancestorBytes -eq 36000 -and -not $nestedLimit.ready -and
-        $emptyParent.ready -and $emptyParent.launch.instructionBudget.ancestorBytes -eq 0)
+        $emptyParent.ready -and $emptyParent.launch.instructionBudget.ancestorBytes -eq 0 -and
+        $emptyParent.launch.dshDiscovery.usesAncestor -and $emptyParent.launch.dshDiscovery.root -ceq $nestedRepo)
     $launchProject = Join-Path $work '启动验收项目'
     [IO.Directory]::CreateDirectory($launchProject) | Out-Null
     $otherLibrary = Join-Path $work 'another library'
@@ -227,6 +228,18 @@ try {
     $launchOverride = Join-Path $launchProject 'AGENTS.override.md'
     $baseHash = (Get-FileHash -LiteralPath $launchBase).Hash
     $launchArgs = @('doctor', '-Project', $launchProject, '-Launch', '-Json')
+    $dshEntry = Join-Path $launchProject '.dsh/skills/renamed-entry.md'
+    Write-Text $dshEntry (@('---', 'name: meeting-actions', 'description: Existing DSH team workflow.', '---', 'Team body.') -join [Environment]::NewLine)
+    $sharedDshSource = Run-Hub ($launchArgs + '-Check') | ConvertFrom-Json
+    $sharedDshSummary = Run-Hub @('doctor', '-Project', $launchProject, '-Launch', '-ShareReport', '-Check')
+    $dshSummary = $sharedDshSummary | ConvertFrom-Json
+    Assert-Test 'Project launch detects a higher-priority DSH entry by its declared name without exposing it in a shared summary' (
+        $sharedDshSource.ready -and $sharedDshSource.launch.dshDiscovery.overrides.Count -eq 1 -and
+        $sharedDshSource.launch.dshDiscovery.overrides[0].dshEntry -ceq $dshEntry -and
+        $sharedDshSource.launch.dshDiscovery.overrides[0].name -ceq 'meeting-actions' -and
+        $dshSummary.dshDiscovery.overrides -eq 1 -and $sharedDshSummary -notmatch 'renamed-entry|meeting-actions' -and
+        [IO.File]::ReadAllText($dshEntry).Contains('Team body.'))
+    Remove-Item -LiteralPath $dshEntry
     Write-Text $launchOverride ' '
     $blankOverride = Run-Hub -Arguments ($launchArgs + '-Check') -ExitCode 1 | ConvertFrom-Json
     Assert-Test 'Whitespace in a project override still shadows the already installed base guide' (
