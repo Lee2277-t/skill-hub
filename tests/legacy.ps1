@@ -76,8 +76,8 @@ try {
         $env:USERPROFILE = Join-Path $work 'default profile'
         $env:CODEX_HOME = Join-Path $work 'custom Codex home'
         $env:DSH_HOME = Join-Path $work 'custom DSH home'
-        Invoke-Package $new @('sync', '-Clients', 'codex') | Out-Null
-        Invoke-Package $new @('sync', '-Clients', 'dsh') | Out-Null
+        Invoke-Package $new @('sync', '-Clients', 'codex', '-Check') | Out-Null
+        Invoke-Package $new @('sync', '-Clients', 'dsh', '-Check') | Out-Null
         $codexLink = Get-Item -LiteralPath (Join-Path $env:CODEX_HOME 'skills/skill-hub')
         $dshLink = Get-Item -LiteralPath (Join-Path $env:DSH_HOME 'skills/skill-hub')
         $router = Join-Path $work 'shared index/skill-hub'
@@ -88,6 +88,16 @@ try {
             -not (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.dsh/skills/skill-hub')))
         [IO.Directory]::Delete($codexLink.FullName, $false)
         [IO.Directory]::Delete($dshLink.FullName, $false)
+        $previousRouter = Join-Path $work 'previous DSH router'
+        [IO.Directory]::CreateDirectory($previousRouter) | Out-Null
+        New-Item -ItemType Junction -Path $dshLink.FullName -Target $previousRouter | Out-Null
+        $syncPreview = & $engine -NoProfile -ExecutionPolicy Bypass -File $newTool sync -Clients dsh -DryRun -Check
+        $previewExit = $LASTEXITCODE
+        $oldJunction = Get-Item -LiteralPath $dshLink.FullName -Force
+        Assert-Legacy 'Sync preflight reports a junction to a different source and preserves it' (
+            $previewExit -eq 1 -and ($syncPreview -join [Environment]::NewLine) -match '冲突 1' -and
+            @($oldJunction.Target) -contains $previousRouter)
+        [IO.Directory]::Delete($oldJunction.FullName, $false)
     } finally {
         $env:USERPROFILE = $savedProfile
         $env:CODEX_HOME = $savedCodexHome

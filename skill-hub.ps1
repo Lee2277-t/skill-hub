@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.28.0'
+$script:Version = '1.28.1'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -817,7 +817,7 @@ function Invoke-Sync {
       需要全量镜像时用 -All（会按 frontmatter 的 name 命名，冲突的跳过）。
     #>
     $idx = Read-Index
-    if (-not $idx) { return }
+    if (-not $idx) { if ($Check) { exit 1 }; return }
 
     # 先生成路由器技能
     $routerDir = Join-Path $script:Hub 'skill-hub'
@@ -835,8 +835,13 @@ function Invoke-Sync {
 
     Write-H $(if ($All) { "同步全量（$($wanted.Count) 个技能 + 路由器）" } else { '同步路由器到各客户端' })
 
+    $hasConflicts = $false
     foreach ($c in $Clients) {
-        if (-not $script:ClientDirs.ContainsKey($c)) { Write-No "未知客户端: $c"; continue }
+        if (-not $script:ClientDirs[$c]) {
+            Write-No "未知客户端或路径不可用: $c"
+            $hasConflicts = $true
+            continue
+        }
         $dir = $script:ClientDirs[$c]
         if (-not (Test-Path -LiteralPath $dir)) {
             if ($DryRun) { Write-Dim "[$c] 目录不存在，会创建: $dir" }
@@ -850,10 +855,9 @@ function Invoke-Sync {
 
         foreach ($name in $pairs.Keys) {
             $target = Join-Path $dir $name
-            if (Test-Path -LiteralPath $target) {
-                $item = Get-Item -LiteralPath $target -Force
-                if ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { $skipped++; continue }
-                $conflict++
+            if (Get-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue) {
+                if (Test-ProjectJunction $target $pairs[$name]) { $skipped++ }
+                else { $conflict++ }
                 continue
             }
             if ($DryRun) { $created++; continue }
@@ -864,15 +868,20 @@ function Invoke-Sync {
         }
 
         $label = Format-CellLocal "[$c]" 14
+        if ($conflict) { $hasConflicts = $true }
         if ($DryRun) { Write-Host "  $label 会新增 $created · 已存在 $skipped · 冲突 $conflict（DryRun）" }
         else { Write-Host "  $label 新增 $created · 已存在 $skipped · 冲突 $conflict" }
     }
 
     Write-Host ''
-    if ($DryRun) { Write-No 'DryRun：没有做任何改动'; return }
-    Write-Ok '完成'
-    Write-Dim 'skill-hub 现在出现在各客户端的技能列表里；它会让 agent 先检索再动手。'
-    if (-not $All) { Write-Dim '想让客户端直接看到全部技能，用：kb.ps1 sync -All' }
+    if ($DryRun) { Write-No 'DryRun：没有做任何改动' }
+    elseif ($hasConflicts) { Write-No '同步完成，列表中的冲突和未配置客户端需要核对。' }
+    else {
+        Write-Ok '完成'
+        Write-Dim 'skill-hub 现在出现在各客户端的技能列表里；它会让 agent 先检索再动手。'
+        if (-not $All) { Write-Dim '想让客户端直接看到全部技能，用：kb.ps1 sync -All' }
+    }
+    if ($Check -and $hasConflicts) { exit 1 }
 }
 function Get-RouterInstructions {
     param([switch]$NativeProject)
@@ -2499,7 +2508,7 @@ skill-hub v$script:Version
   -InstructionBudgetBytes <n>  项目安装和 -Launch 的 Codex 启动说明字节上限（默认 32768）
   -ShareReport      输出适合分享的只读 -Launch JSON 摘要
   -Json             find/index/route-check/route-review/doctor/rollback 输出 JSON
-  -Check            doctor 发现故障时返回退出码 1
+  -Check            doctor 和 sync 发现故障或冲突时返回退出码 1
   -DryRun           只演练
 "@ -ForegroundColor Gray
 }

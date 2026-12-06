@@ -172,6 +172,8 @@ args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-h
 
 在 PowerShell 中可用 `.\skill-hub.ps1 sync -Clients codex,dsh` 将路由器同步到两个客户端的 `skills` 子目录。默认使用与 `install` 相同的 `CODEX_HOME` 和 `DSH_HOME`。配置了 `clients` 时，按其中的路径同步。
 
+加上 `-DryRun -Check` 可将同步预演用于 CI。索引缺失、客户端路径不可用，或现有入口指向不同来源时，预演会返回退出码 `1`。发生冲突时保留现有入口。
+
 ## 关于目录结构
 
 ```
