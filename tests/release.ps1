@@ -246,6 +246,15 @@ try {
         $shared.routing.status -ceq 'invalid-rules' -and $shared.routing.issues -eq 1 -and
         $publicReport -notmatch 'private-project|meeting-actions|[^a-z][a-z]:[\\/]' -and
         $brokenSummary.result -ceq 'inspection-error' -and $brokenPublic -notmatch 'private-missing-project')
+    $validShareConfig = [IO.File]::ReadAllBytes($configPath)
+    Write-Text $configPath '{ "local_config_private_fixture": '
+    try {
+        $configurationFailure = Run-Hub -Arguments ($launchArgs + @('-ShareReport', '-Check')) -ExitCode 1
+    } finally { [IO.File]::WriteAllBytes($configPath, $validShareConfig) }
+    $configurationSummary = $configurationFailure | ConvertFrom-Json
+    Assert-Test 'A shareable report masks configuration failures before the project can load' (
+        $configurationSummary.result -ceq 'configuration-error' -and -not $configurationSummary.ready -and
+        $configurationFailure -notmatch 'local_config_private_fixture|skill-hub\.config\.json')
     $withCases = $launchArgs + @('-Cases', (Join-Path $work 'examples/routing-cases.demo.json'), '-Check')
     $passingGate = Run-Hub $withCases | ConvertFrom-Json
     $launchRoutes = Join-Path $work 'examples/routes.demo.json'

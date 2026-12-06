@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.19.0'
+$script:Version = '1.20.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -84,70 +84,85 @@ function Expand-PathTemplate {
     return [IO.Path]::GetFullPath($p)
 }
 
-$script:ConfigPath = Join-Path $PSScriptRoot 'skill-hub.config.json'
-$script:Config = $null
-if (Test-Path -LiteralPath $script:ConfigPath) {
-    $script:Config = [IO.File]::ReadAllText($script:ConfigPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
-}
-
-if ($script:Config) {
-    if ($script:Config.hubDir -and -not $explicitHub) { $script:Hub = Expand-PathTemplate $script:Config.hubDir }
-    if ($script:Config.skillsRoot -and -not $explicitRoot) { $Root = Expand-PathTemplate $script:Config.skillsRoot }
-}
-$script:RoutesPath = if ($Routes) {
-    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Routes)
-} elseif ($script:Config -and $script:Config.routes) {
-    Expand-PathTemplate $script:Config.routes
-}
-$script:SkillLockPaths = @{}
-if ($null -ne $script:Config.skillLocks) {
-    if ($script:Config.skillLocks -isnot [pscustomobject]) { throw 'skillLocks must map skill IDs to lock file paths.' }
-    foreach ($property in $script:Config.skillLocks.PSObject.Properties) {
-        $id = $property.Name.Replace('/', '\')
-        if (-not $id.Trim() -or $property.Value -isnot [string] -or -not $property.Value.Trim() -or
-            $script:SkillLockPaths.ContainsKey($id)) { throw 'Invalid or duplicate skillLocks mapping.' }
-        $script:SkillLockPaths[$id] = Expand-PathTemplate $property.Value
-    }
-}
-if (-not $Root -or -not $script:Hub) { throw '技能库根目录或索引目录的路径变量没有设置。' }
-$Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
-$script:Hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Hub)
-$script:IndexPath = Join-Path $script:Hub 'index.json'
-
-# 客户端 skills 目录
-$script:ClientDirs = @{}
-$clientMap = if ($script:Config -and $script:Config.clients) { $script:Config.clients } else {
-    [pscustomobject]@{
-        codex = '~/.codex/skills'; qoder = '~/.qoder-cn/skills'
-        workbuddy = '~/.workbuddy/skills'; claude = '~/.claude/skills'
-        agents = '~/.agents/skills'
-    }
-}
-foreach ($prop in $clientMap.PSObject.Properties) {
-    $script:ClientDirs[$prop.Name] = Expand-PathTemplate $prop.Value
-}
-
-# 知识库（不是技能，但 agent 同样找不到）
-$script:KnowledgeRoots = @()
-if ($script:Config -and $script:Config.knowledgeRoots) {
-    foreach ($k in $script:Config.knowledgeRoots) {
-        $script:KnowledgeRoots += @{ Id = $k.id; Path = (Expand-PathTemplate $k.path); Desc = $k.desc }
+function Write-ShareReportFailure {
+    param([string]$Result)
+    ConvertTo-Json -InputObject @{
+        schema = 'skill-hub.launch-summary.v1'; version = $script:Version; ready = $false; result = $Result
     }
 }
 
-# 要注入说明的文件
-$script:InstructionTargets = @()
-if ($script:Config -and $script:Config.instructionTargets) {
-    foreach ($x in $script:Config.instructionTargets) {
-        $script:InstructionTargets += @{ Label = $x.label; Path = (Expand-PathTemplate $x.path) }
+try {
+    $script:ConfigPath = Join-Path $PSScriptRoot 'skill-hub.config.json'
+    $script:Config = $null
+    if (Test-Path -LiteralPath $script:ConfigPath) {
+        $script:Config = [IO.File]::ReadAllText($script:ConfigPath, [Text.Encoding]::UTF8) | ConvertFrom-Json
     }
-} else {
-    $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
-    $codexHomePath = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
-    $script:InstructionTargets = @(
-        @{ Label = 'DSH 全局'; Path = (Join-Path $dshHomePath 'AGENTS.md') }
-        @{ Label = 'Codex 全局'; Path = (Join-Path $codexHomePath 'AGENTS.md') }
-    )
+
+    if ($script:Config) {
+        if ($script:Config.hubDir -and -not $explicitHub) { $script:Hub = Expand-PathTemplate $script:Config.hubDir }
+        if ($script:Config.skillsRoot -and -not $explicitRoot) { $Root = Expand-PathTemplate $script:Config.skillsRoot }
+    }
+    $script:RoutesPath = if ($Routes) {
+        $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Routes)
+    } elseif ($script:Config -and $script:Config.routes) {
+        Expand-PathTemplate $script:Config.routes
+    }
+    $script:SkillLockPaths = @{}
+    if ($null -ne $script:Config.skillLocks) {
+        if ($script:Config.skillLocks -isnot [pscustomobject]) { throw 'skillLocks must map skill IDs to lock file paths.' }
+        foreach ($property in $script:Config.skillLocks.PSObject.Properties) {
+            $id = $property.Name.Replace('/', '\')
+            if (-not $id.Trim() -or $property.Value -isnot [string] -or -not $property.Value.Trim() -or
+                $script:SkillLockPaths.ContainsKey($id)) { throw 'Invalid or duplicate skillLocks mapping.' }
+            $script:SkillLockPaths[$id] = Expand-PathTemplate $property.Value
+        }
+    }
+    if (-not $Root -or -not $script:Hub) { throw '技能库根目录或索引目录的路径变量没有设置。' }
+    $Root = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Root)
+    $script:Hub = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($script:Hub)
+    $script:IndexPath = Join-Path $script:Hub 'index.json'
+
+    # 客户端 skills 目录
+    $script:ClientDirs = @{}
+    $clientMap = if ($script:Config -and $script:Config.clients) { $script:Config.clients } else {
+        [pscustomobject]@{
+            codex = '~/.codex/skills'; qoder = '~/.qoder-cn/skills'
+            workbuddy = '~/.workbuddy/skills'; claude = '~/.claude/skills'
+            agents = '~/.agents/skills'
+        }
+    }
+    foreach ($prop in $clientMap.PSObject.Properties) {
+        $script:ClientDirs[$prop.Name] = Expand-PathTemplate $prop.Value
+    }
+
+    # 知识库（不是技能，但 agent 同样找不到）
+    $script:KnowledgeRoots = @()
+    if ($script:Config -and $script:Config.knowledgeRoots) {
+        foreach ($k in $script:Config.knowledgeRoots) {
+            $script:KnowledgeRoots += @{ Id = $k.id; Path = (Expand-PathTemplate $k.path); Desc = $k.desc }
+        }
+    }
+
+    # 要注入说明的文件
+    $script:InstructionTargets = @()
+    if ($script:Config -and $script:Config.instructionTargets) {
+        foreach ($x in $script:Config.instructionTargets) {
+            $script:InstructionTargets += @{ Label = $x.label; Path = (Expand-PathTemplate $x.path) }
+        }
+    } else {
+        $dshHomePath = if ($env:DSH_HOME) { $env:DSH_HOME } else { Join-Path $env:USERPROFILE '.dsh' }
+        $codexHomePath = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }
+        $script:InstructionTargets = @(
+            @{ Label = 'DSH 全局'; Path = (Join-Path $dshHomePath 'AGENTS.md') }
+            @{ Label = 'Codex 全局'; Path = (Join-Path $codexHomePath 'AGENTS.md') }
+        )
+    }
+} catch {
+    if ($Command -ieq 'doctor' -and $ShareReport) {
+        Write-ShareReportFailure 'configuration-error'
+        exit 1
+    }
+    throw
 }
 
 function Write-H { param($t) Write-Host "`n=== $t ===" -ForegroundColor Cyan }
@@ -2434,7 +2449,7 @@ switch ($Command.ToLower()) {
             if (-not $Project -or -not $Launch -or $Fix) { throw '-ShareReport requires -Project and -Launch and is read-only.' }
             try { Invoke-ProjectDoctor }
             catch {
-                ConvertTo-Json -InputObject @{ schema = 'skill-hub.launch-summary.v1'; version = $script:Version; ready = $false; result = 'inspection-error' }
+                Write-ShareReportFailure 'inspection-error'
                 exit 1
             }
         } elseif ($Project) { Invoke-ProjectDoctor } else { Invoke-Doctor }

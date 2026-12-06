@@ -76,7 +76,7 @@ JSON 的 `index.status` 会区分 `missing`、`invalid`、`root-mismatch` 和 `r
 
 `launch.instructionBudget` 会计算从文件开头到 Skill Hub 标记块末尾的 UTF-8 字节数，默认用 Codex 的 32 KiB 上限。超过上限时，体检会标记未就绪，保留团队文件。使用自定义 `project_doc_max_bytes` 时，可以用 `-InstructionBudgetBytes` 传入同一上限。这项检查只计指定目录下的文件，其他目录或全局说明仍要按真实会话核验。[Codex 启动文件说明](https://learn.chatgpt.com/docs/agent-configuration/agents-md)
 
-需要把结果发到问题单时，用 `doctor -Project <项目目录> -Launch -ShareReport -Check`。它输出只读 JSON 摘要，保留就绪状态、失败阶段和数量，省略本机路径、技能 ID、任务案例名和异常原文。要定位具体文件，使用完整的本地 `-Json` 报告。
+需要把结果发到问题单时，用 `doctor -Project <项目目录> -Launch -ShareReport -Check`。它输出只读 JSON 摘要，保留就绪状态、失败阶段和数量，省略本机路径、技能 ID、任务案例名和异常原文。如果配置文件在项目检查前就读失败，仍会输出 `configuration-error`。要定位具体文件，使用完整的本地 `-Json` 报告。
 
 ### 换目录升级已有项目
 
