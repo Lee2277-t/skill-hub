@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.22.1'
+$script:Version = '1.23.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -866,7 +866,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument route '�
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File $scriptArgument read '技能 ID' -ExpectedSha256 'SHA-256' -Root $rootArgument -Hub $hubArgument
 ``````
 
-- ambiguous 只在 candidates 中按用户任务消歧，并使用选中候选的 id 和 sha256。仍无法判断时询问。no-match 时可继续通常流程。任何后续检索都跳过 excluded 中的技能。
+- ambiguous 只在 candidates 中按用户任务消歧，并使用选中候选的 id 和 sha256。仍无法判断时询问。
+- no-match 时，如果任务适合复用技能，用两三个关键词继续检索。MCP 用 search_skills，将候选 id 和可用的 sha256 传给 read_skill。终端用同一脚本的 find 命令，保留 -Hub 并加 -Json；用候选 dir 和 hash 运行上面的读取命令，空 dir 写成 '.'。后续检索跳过 excluded 中的技能。没有合适候选就继续完成任务。
 - $nativeFallback 读完技能正文后应用相关步骤。用户点名时可读取指定技能。问候、计算和闲聊可直接回答。
 "@
     }
@@ -2193,12 +2194,12 @@ function Invoke-SkillMcp {
     $readOnly = @{ readOnlyHint = $true; openWorldHint = $false }
     $mcpTools = @(
         @{
-            name = 'search_skills'; description = 'Search the configured local Skill Hub by task keywords. Call first for meetings, document preparation, release checklists, troubleshooting, and design. Returns candidate IDs and descriptions, or an empty list.'
+            name = 'search_skills'; description = 'Search the configured local Skill Hub by task keywords. Use after a no-match from route_task for reusable work, or first when routing is unavailable. Returns candidate IDs, indexed SHA-256 digests and descriptions.'
             inputSchema = @{ type = 'object'; properties = @{ query = @{ type = 'string'; minLength = 1; maxLength = 512 }; limit = @{ type = 'integer'; minimum = 1; maximum = 10 } }; required = @('query'); additionalProperties = $false }
             annotations = $readOnly
         }
         @{
-            name = 'read_skill'; description = 'Read the full SKILL.md for a candidate returned by route_task or search_skills. For route_task use the returned SHA-256 as expectedSha256.'
+            name = 'read_skill'; description = 'Read the full SKILL.md for a candidate returned by route_task or search_skills. Use the returned sha256 as expectedSha256 when available.'
             inputSchema = @{ type = 'object'; properties = @{ id = @{ type = 'string'; minLength = 1 }; expectedSha256 = @{ type = 'string'; pattern = '^[a-fA-F0-9]{64}$' } }; required = @('id'); additionalProperties = $false }
             annotations = $readOnly
         }
@@ -2211,9 +2212,9 @@ function Invoke-SkillMcp {
         }
     }
     $instructions = if ($script:RoutesPath) {
-        'Before reusable work call route_task with the complete user task and readMatched=true, before search or native discovery. On a unique match use the verified content. If content was not requested pass selected.id and selected.sha256 to read_skill. If ambiguous use only the returned candidates and their digests. Exclude all returned excluded IDs from fallback discovery. If no skill applies, complete the task normally.'
+        'Before reusable work call route_task with the complete user task and readMatched=true, before search or native discovery. On a unique match use the verified content. If content was not requested pass selected.id and selected.sha256 to read_skill. If ambiguous use only the returned candidates and their digests. On no-match for reusable work, use search_skills with two or three specific keywords. Exclude all returned excluded IDs from fallback discovery. Pass the chosen candidate ID and available sha256 to read_skill. If no skill applies, complete the task normally.'
     } else {
-        'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, read_skill for the chosen ID, then apply the skill. Continue normally when no skill matches.'
+        'Before reusable work such as meeting notes, release checklists, document work or troubleshooting, use search_skills on this configured library. Use two or three task keywords, pass the chosen ID and available sha256 to read_skill, then apply the skill. Continue normally when no skill matches.'
     }
     while ($null -ne ($line = $stdin.ReadLine())) {
         if (-not $line.Trim()) { continue }
@@ -2256,7 +2257,7 @@ function Invoke-SkillMcp {
                             $found = Invoke-Find -Terms @($arguments.query) -Limit $limit -SearchIndex $index -ReturnObject
                             $candidates = @($found.skills | ForEach-Object {
                                 $id = if ($_.dir) { $_.dir } else { '.' }
-                                @{ id = $id; name = $_.name; description = $_.description }
+                                @{ id = $id; name = $_.name; description = $_.description; sha256 = $_.hash }
                             })
                             $body = ConvertTo-Json -InputObject @{ skills = $candidates } -Depth 5 -Compress
                             $evidenceEntry = @{ event = 'search_skills'; outcome = 'ok'; candidateCount = $candidates.Count }

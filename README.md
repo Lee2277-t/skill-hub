@@ -107,7 +107,7 @@ command = "powershell.exe"
 args = ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", 'C:\path\to\skill-hub.ps1', "mcp"]
 ```
 
-服务使用脚本旁的配置文件，也可在 `args` 末尾加 `-Root`、`-Hub` 与对应的路径。先生成索引。`search_skills` 返回候选简介和标识，`read_skill` 只读取标识对应的 `SKILL.md`；服务没有写入或通用命令执行工具。首次配置后开新会话验证。
+服务使用脚本旁的配置文件，也可在 `args` 末尾加 `-Root`、`-Hub` 与对应的路径。先生成索引。`search_skills` 返回候选简介、标识和索引中的 `sha256`，可将哈希作为 `expectedSha256` 传给 `read_skill` 校验读取。服务没有写入或通用命令执行工具。首次配置后开新会话验证。
 
 ## 命令
 
@@ -196,6 +196,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 命中一条规则时，结果给出技能 ID、命中的原始短语和索引里的 SHA-256。命中多条时保留候选，明确返回 `ambiguous`。排除词命中的技能会出现在 `excluded` 中，便于核对原因。匹配支持连续中文及全角英文。预期结果保存在用例文件中，可以连同规则提交给团队并放进 CI。
 
 配置了规则的 MCP 会公开 `route_task`。传入 `readMatched: true` 时，唯一命中会在同一次调用中校验 SHA-256，并在 `content` 返回正文。歧义或无匹配时，`content` 为 `null`。省略这个参数仍可只查看路由，随后把 `selected.id` 和 `selected.sha256` 分别作为 `read_skill` 的 `id` 和 `expectedSha256`。文件在索引后被改动时，读取会失败，重建索引后可复验。随包的 10 个用例涵盖连续中文、相似技能、明确排除、全角字符和无匹配。
+
+显式规则只覆盖配置的技能。收到仍适合复用技能的未命中任务时，启动规则会让 Agent 继续用关键词检索索引并跳过 `excluded` 中的候选。查到合适技能后，可按候选的索引哈希校验正文。
 
 终端可在 `route` 加 `-ReadMatch` 完成同样的操作。需要从歧义候选里选择时，用 `read '<id>' -ExpectedSha256 '<sha256>'`，并使用和路由命令相同的 `-Root` 与 `-Hub`。已经安装过项目规则的用户可重新运行 `install -Project` 更新引导。
 

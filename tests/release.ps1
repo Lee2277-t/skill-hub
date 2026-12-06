@@ -650,8 +650,11 @@ try {
     Assert-Test 'Configured MCP tells the client to route the full task and read the returned digest first' (
         $answers[0].result.instructions -match 'call route_task with the complete user task' -and
         $answers[0].result.instructions -match 'before search or native discovery' -and
-        $answers[0].result.instructions -match 'selected\.sha256')
+        $answers[0].result.instructions -match 'selected\.sha256' -and
+        $answers[0].result.instructions -match 'On no-match for reusable work, use search_skills' -and
+        $cleanOverride -match 'no-match.+跳过 excluded')
     Assert-Test 'MCP searches and reads selected skills from the configured index, with an empty no-match' ($match.skills[0].name -eq 'meeting-actions' -and
+        $match.skills[0].sha256 -ceq $cliRoute.selected.sha256 -and
         $answers[3].result.content[0].text.Contains('[DEMO-MEETING]') -and $noMatch.skills.Count -eq 0)
     Assert-Test 'MCP rejects a file request that is not an indexed skill ID' ($answers[5].result.isError -eq $true)
     $mcpRoute = $answers[6].result.content[0].text | ConvertFrom-Json
