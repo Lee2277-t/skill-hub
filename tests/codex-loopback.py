@@ -12,9 +12,16 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-TASK = "把这份虚构会议纪要整理成会后待办，保留负责人和期限。"
-SKILL = r"协作\meeting-actions"
-MARKER = "[DEMO-MEETING]"
+CASES = {
+    "meeting": ("把这份虚构会议纪要整理成会后待办，保留负责人和期限。",
+                "matched", (r"协作\meeting-actions",), "[DEMO-MEETING]"),
+    "release": ("给虚构软件做发布检查，仅做技术验收。",
+                "matched", (r"发布\release-checklist",), "[DEMO-RELEASE]"),
+    "ambiguous": ("帮我给虚构软件做发布检查。",
+                  "ambiguous", (r"发布\release-checklist", r"发布\release-announcement"), "请确认是技术验收还是对外公告？"),
+    "unrelated": ("给出一个植物拉丁学名的排版示例。",
+                  "no-match", (), "属名首字母大写，种加词小写。"),
+}
 CALL_ID = "skillhub_fixture_call"
 READ_ID = "skillhub_fixture_read"
 
@@ -49,8 +56,8 @@ def find_decision(payload):
             if result:
                 return result
     if isinstance(payload, dict):
-        if payload.get("status") == "matched" and payload.get("selected"):
-            return payload["selected"]
+        if payload.get("status") in ("matched", "ambiguous", "no-match"):
+            return payload
         return find_decision(payload.get("text") or payload.get("content"))
     return None
 
@@ -78,26 +85,35 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         route_tool = find_tool(body.get("tools", []), "route_task")
         read_tool = find_tool(body.get("tools", []), "read_skill")
+        task, status, skill_ids, reply = self.server.case
         single = not self.server.split_calls
         final_step = 1 if single else 2
-        result_seen = MARKER in json.dumps(tool_output(body, CALL_ID if single else READ_ID), ensure_ascii=False)
-        marker_seen = MARKER in json.dumps(body, ensure_ascii=False)
+        delivered = tool_output(body, CALL_ID if single else READ_ID)
+        marker_seen = "[DEMO-" in json.dumps(body, ensure_ascii=False)
+        if status == "matched":
+            result_seen = reply in json.dumps(delivered, ensure_ascii=False)
+        else:
+            decision = find_decision(delivered)
+            result_seen = bool(decision and decision["status"] == status and not marker_seen
+                               and decision.get("selected") is None and "content" in decision and decision["content"] is None
+                               and {entry["id"] for entry in decision["candidates"]} == set(skill_ids))
         count = len(self.server.requests)
         self.server.requests.append({"routeTool": bool(route_tool), "marker": marker_seen, "toolOutput": result_seen})
         response_id = f"fixture-response-{count}"
 
         if count == 0 and route_tool and not marker_seen:
-            item = make_call(route_tool, CALL_ID, {"task": TASK, "readMatched": single})
+            item = make_call(route_tool, CALL_ID, {"task": task, "readMatched": single})
         elif not single and count == 1 and read_tool and not marker_seen:
-            selected = find_decision(tool_output(body, CALL_ID))
-            if not selected or selected.get("id") != SKILL or not re.fullmatch("[0-9a-fA-F]{64}", selected.get("sha256", "")):
+            decision = find_decision(tool_output(body, CALL_ID)) or {}
+            selected = decision.get("selected") or {}
+            if selected.get("id") not in skill_ids or not re.fullmatch("[0-9a-fA-F]{64}", selected.get("sha256", "")):
                 self.send_error(422)
                 return
             item = make_call(read_tool, READ_ID, {"id": selected["id"], "expectedSha256": selected["sha256"]})
         elif count == final_step and result_seen:
             item = {
                 "type": "message", "id": "msg_skill_hub", "role": "assistant",
-                "content": [{"type": "output_text", "text": MARKER}],
+                "content": [{"type": "output_text", "text": reply}],
             }
         else:
             self.send_error(422)
@@ -120,7 +136,8 @@ class ResponsesFixture(BaseHTTPRequestHandler):
         self.wfile.write(payload)
 
 
-def verify(codex, pwsh, timeout, split_calls):
+def verify(codex, pwsh, timeout, split_calls, case_name):
+    task, status, skill_ids, reply = CASES[case_name]
     release = Path(__file__).resolve().parent.parent
     shell = [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]
     with tempfile.TemporaryDirectory(prefix="skill-hub-codex-wire-") as directory:
@@ -141,6 +158,7 @@ def verify(codex, pwsh, timeout, split_calls):
         with ThreadingHTTPServer(("127.0.0.1", 0), ResponsesFixture) as server:
             server.requests = []
             server.split_calls = split_calls
+            server.case = CASES[case_name]
             worker = threading.Thread(target=server.serve_forever, daemon=True)
             worker.start()
             try:
@@ -158,7 +176,7 @@ def verify(codex, pwsh, timeout, split_calls):
                     "-c", "mcp_servers.skill_hub.command=" + json.dumps(pwsh),
                     "-c", "mcp_servers.skill_hub.required=true",
                     "-c", "mcp_servers.skill_hub.args=" + json.dumps(mcp_args, ensure_ascii=False),
-                    "-m", "fixture-model", TASK,
+                    "-m", "fixture-model", task,
                 ]
                 run = subprocess.run(command, env=env, capture_output=True, timeout=timeout)
                 requests = server.requests
@@ -174,13 +192,13 @@ def verify(codex, pwsh, timeout, split_calls):
                 continue
         completed = any(event.get("type") == "turn.completed" for event in events)
         applied = any(
-            event.get("item", {}).get("type") == "agent_message" and MARKER in event["item"].get("text", "")
+            event.get("item", {}).get("type") == "agent_message" and reply == event["item"].get("text")
             for event in events
         )
         evidence = None
         if trace.is_file():
             checked = subprocess.run(
-                shell + [sample["tool"], "evidence-check", str(trace), "matched", SKILL],
+                shell + [sample["tool"], "evidence-check", str(trace), status] + (list(skill_ids) if status == "matched" else []),
                 capture_output=True, timeout=20,
             )
             if checked.stdout.startswith(b"{"):
@@ -188,12 +206,16 @@ def verify(codex, pwsh, timeout, split_calls):
         expected_requests = 3 if split_calls else 2
         passed = bool(run.returncode == 0 and completed and applied and evidence and evidence["ok"]
                       and len(requests) == expected_requests and requests[-1]["toolOutput"])
+        mode = "separate-route-and-read" if split_calls else "combined-route-and-read"
+        if status != "matched":
+            mode = "route-without-read"
         return {
             "schema": "skill-hub.codex-loopback.v1",
             "ok": passed,
             "client": "installed Codex CLI",
             "provider": "deterministic loopback fixture",
-            "mode": "separate-route-and-read" if split_calls else "combined-route-and-read",
+            "case": case_name,
+            "mode": mode,
             "cliExit": run.returncode, "requests": requests,
             "turnCompleted": completed, "responseMarker": applied, "evidence": evidence,
         }
@@ -204,14 +226,17 @@ def main():
     parser.add_argument("--codex", default="codex.exe")
     parser.add_argument("--pwsh", default="pwsh.exe")
     parser.add_argument("--timeout", type=int, choices=range(15, 121), metavar="15-120", default=45)
+    parser.add_argument("--case", choices=CASES, default="meeting")
     parser.add_argument("--split-calls", action="store_true", help="Verify the compatible two-tool path")
     args = parser.parse_args()
+    if args.split_calls and CASES[args.case][1] != "matched":
+        parser.error("--split-calls needs a case with one matching skill.")
     codex = shutil.which(args.codex)
     pwsh = shutil.which(args.pwsh)
     if not codex or not pwsh:
         parser.error("Provide native Codex and PowerShell executables using --codex and --pwsh.")
     try:
-        result = verify(str(Path(codex).resolve()), str(Path(pwsh).resolve()), args.timeout, args.split_calls)
+        result = verify(str(Path(codex).resolve()), str(Path(pwsh).resolve()), args.timeout, args.split_calls, args.case)
     except subprocess.TimeoutExpired:
         result = {"schema": "skill-hub.codex-loopback.v1", "ok": False, "state": "timeout"}
     print(json.dumps(result, ensure_ascii=True, indent=2))

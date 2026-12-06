@@ -267,7 +267,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\skill-hub.ps1 route-ch
 pwsh.exe -NoProfile -File .\tests\codex-live.ps1 -Case meeting -TimeoutSeconds 90
 ```
 
-如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。它验证 Codex 是否能发现 MCP 工具、把真实读取结果带回下一次模型请求，以及验收日志能否核对。默认测试同一次调用里匹配并读取的流程；加 `--split-calls` 可复验先匹配、再按哈希读取的兼容流程。模型能否自行选择和应用技能，仍用上面的真实会话测试验收。
+如果只要验证客户端协议，可用 Python 3.10 以上运行 `python tests/codex-loopback.py`。脚本启动已安装的 Codex 可执行文件，使用临时 `CODEX_HOME` 和只监听本机的测试服务。默认测试同一次调用里匹配并读取的流程。`--case release` 验证技术发布和对外公告的排除规则，`--case ambiguous` 和 `--case unrelated` 验证歧义或无匹配时没有把技能正文传给客户端。会议和发布用例都可加 `--split-calls`，复验先匹配、再按哈希读取的流程。模型能否自行选择和应用技能，仍用上面的真实会话测试验收。
 
 用 `examples` 的索引和空白测试项目。DSH NEXT 从 `install -Project` 后的项目根目录启动。Codex 可在同一个测试项目连接上面的只读 MCP。每个用例开一个新会话，发送普通任务描述。确认客户端的工具调用、工具结果和最后回复。
 
