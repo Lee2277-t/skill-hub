@@ -110,6 +110,13 @@ try {
     $chosen = Run-Hub @('find', '发布检查 回滚清单 技术变更', '-Json') | ConvertFrom-Json
     $none = Run-Hub @('find', '海水盐分 [?', '-Json') | ConvertFrom-Json
     Assert-Test 'Matching, disambiguation and no-result CLI output are distinct' ($ambiguous.skills.Count -eq 2 -and $chosen.skills[0].name -eq 'release-checklist' -and $none.skills.Count -eq 0)
+    $wideSearch = Run-Hub @('find', 'ｍｅｅｔｉｎｇ－ａｃｔｉｏｎｓ', '-Json') | ConvertFrom-Json
+    $knowledgeHub = Join-Path $work 'knowledge search fixture'
+    Write-Text (Join-Path $knowledgeHub 'index.json') '{"skills":[],"knowledge":[{"id":"notes","desc":"落地发布"},{"id":"落地发布"}]}'
+    $knowledgeSearch = Run-Hub @('find', '落地发布', '-Hub', $knowledgeHub, '-Json') | ConvertFrom-Json
+    Assert-Test 'Keyword search normalizes width and orders knowledge by actual relevance' (
+        $wideSearch.skills.Count -eq 1 -and $wideSearch.skills[0].name -ceq 'meeting-actions' -and
+        $knowledgeSearch.knowledge.Count -eq 2 -and $knowledgeSearch.knowledge[0].id -ceq '落地发布')
 
     $skillText = [IO.File]::ReadAllText((Join-Path $work 'examples\skills\协作\meeting-actions\SKILL.md'))
     $backupName = 'meeting-actions.bak-20261129'

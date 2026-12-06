@@ -60,7 +60,7 @@ if (-not $Hub) { $Hub = Join-Path $env:USERPROFILE '.skill-hub' }
 if (-not $Root) { $Root = Join-Path $env:USERPROFILE '.skills' }
 $script:Hub = $Hub
 $script:IndexPath = Join-Path $Hub 'index.json'
-$script:Version = '1.20.2'
+$script:Version = '1.21.0'
 
 # ---------------------------------------------------------------- 配置
 #
@@ -408,35 +408,47 @@ function Invoke-Find {
     $words = @($Terms | ForEach-Object { $_ -split '\s+' } | Where-Object { $_ } | Select-Object -Unique)
     if ($words.Count -eq 0) { Write-Bad '用法: kb.ps1 find <关键词...>'; return }
 
-    $scored = @()
-    foreach ($s in $idx.skills) {
-        $score = 0
-        foreach ($word in $words) {
-            $w = [System.Management.Automation.WildcardPattern]::Escape($word)
-            if ($s.name -ieq $word) { $score += 20 }
-            if ($s.name -like "*$w*") { $score += 10 }
-            if ($s.category -like "*$w*") { $score += 4 }
-            if ($s.folder -like "*$w*") { $score += 6 }
-            if ($s.description -like "*$w*") { $score += 3 }
-            if ($s.dir -like "*$w*") { $score += 1 }
-        }
-        if ($score -gt 0) { $scored += [pscustomobject]@{ Score = $score; Skill = $s } }
+    $form = [Text.NormalizationForm]::FormKC
+    $patterns = @{}
+    foreach ($word in $words) {
+        $key = $word.Normalize($form)
+        $patterns[$key] = '*' + [System.Management.Automation.WildcardPattern]::Escape($key) + '*'
     }
+    $scored = @(foreach ($s in $idx.skills) {
+        $name = ([string]$s.name).Normalize($form)
+        $category = ([string]$s.category).Normalize($form)
+        $folder = ([string]$s.folder).Normalize($form)
+        $description = ([string]$s.description).Normalize($form)
+        $directory = ([string]$s.dir).Normalize($form)
+        $score = 0
+        foreach ($key in $patterns.Keys) {
+            $pattern = $patterns[$key]
+            if ($name -ieq $key) { $score += 20 }
+            if ($name -like $pattern) { $score += 10 }
+            if ($category -like $pattern) { $score += 4 }
+            if ($folder -like $pattern) { $score += 6 }
+            if ($description -like $pattern) { $score += 3 }
+            if ($directory -like $pattern) { $score += 1 }
+        }
+        if ($score -gt 0) { [pscustomobject]@{ Score = $score; Skill = $s } }
+    })
 
     # 知识库也算
-    $kbHits = @()
-    foreach ($k in $idx.knowledge) {
+    $kbHits = @(foreach ($k in $idx.knowledge) {
+        $id = ([string]$k.id).Normalize($form)
+        $description = ([string]$k.desc).Normalize($form)
+        $topics = @($k.topics | ForEach-Object { ([string]$_).Normalize($form) })
         $score = 0
-        foreach ($word in $words) {
-            $w = [System.Management.Automation.WildcardPattern]::Escape($word)
-            if ($k.id -like "*$w*") { $score += 10 }
-            if ($k.desc -like "*$w*") { $score += 3 }
-            foreach ($t in $k.topics) { if ($t -like "*$w*") { $score += 2 } }
+        foreach ($pattern in $patterns.Values) {
+            if ($id -like $pattern) { $score += 10 }
+            if ($description -like $pattern) { $score += 3 }
+            foreach ($topic in $topics) { if ($topic -like $pattern) { $score += 2 } }
         }
-        if ($score -gt 0) { $kbHits += [pscustomobject]@{ Score = $score; KB = $k } }
-    }
+        if ($score -gt 0) { [pscustomobject]@{ Score = $score; KB = $k } }
+    })
 
     $scored = @($scored | Sort-Object @{Expression = 'Score'; Descending = $true}, @{Expression = { $_.Skill.name }}, @{Expression = { $_.Skill.path }} | Select-Object -First $Limit)
+    $kbHits = @($kbHits | Sort-Object @{Expression = 'Score'; Descending = $true}, @{Expression = { $_.KB.id }}, @{Expression = { $_.KB.path }})
 
     if ($Json -or $ReturnObject) {
         $result = [pscustomobject]@{
