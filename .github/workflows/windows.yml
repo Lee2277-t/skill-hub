@@ -35,6 +35,10 @@ jobs:
           foreach ($suite in @('legacy', 'upgrade')) {
             $baseline = Join-Path $env:RUNNER_TEMP "skill-hub-$suite"
             $baselineCommit = (Get-Content -LiteralPath "tests/$suite-baseline.txt" -Raw).Trim()
+            git cat-file -e "$baselineCommit^{commit}" 2>$null
+            if ($LASTEXITCODE -ne 0) {
+              throw "tests/$suite-baseline.txt pins $baselineCommit, which is not a commit in this checkout. A rewritten history orphans old shas; repoint the pin at a commit reachable from origin."
+            }
             git archive --format=zip -o "$baseline.zip" $baselineCommit -- skill-hub.ps1
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             Expand-Archive -LiteralPath "$baseline.zip" -DestinationPath $baseline
