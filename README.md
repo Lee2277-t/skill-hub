@@ -1,5 +1,7 @@
 # skill-hub
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Latest release](https://img.shields.io/github/v/release/Lee2277-t/skill-hub?display_name=tag)](https://github.com/Lee2277-t/skill-hub/releases)
+
 [![Windows checks](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml/badge.svg)](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml)
 
 Windows 上的本地技能库维护工具。它为 **Codex 和 DSH NEXT** 生成启动规则，让 Agent 收到任务后按需检索技能。`doctor` 检查索引、技能入口和引用，也能预览、修复和撤销常见故障。
