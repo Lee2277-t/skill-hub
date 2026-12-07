@@ -333,4 +333,4 @@ python tools/package_candidate.py --output 'C:\path\to\candidate'
 
 ## 许可
 
-AGPL-3.0-only。
+MIT。
