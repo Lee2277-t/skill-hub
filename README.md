@@ -93,3 +93,8 @@ GitHub Actions 用 Windows PowerShell 和 PowerShell 7 跑这两个测试脚本�
 ## 许可
 
 MIT。
+
+
+## 相关项目
+
+- [dsh-skill-index](https://github.com/Lee2277-t/dsh-skill-index)：同一套思路的 DSH 插件版，在 Harness 会话里直接检索技能库；本仓库是零依赖的 PowerShell 索引器。
