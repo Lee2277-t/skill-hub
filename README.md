@@ -1,5 +1,7 @@
 # skill-hub
 
+**中文** · [English](README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![Latest release](https://img.shields.io/github/v/release/Lee2277-t/skill-hub?display_name=tag)](https://github.com/Lee2277-t/skill-hub/releases)
 
 [![Windows checks](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml/badge.svg)](https://github.com/Lee2277-t/skill-hub/actions/workflows/windows.yml)
