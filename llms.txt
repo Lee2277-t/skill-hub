@@ -1,0 +1,9 @@
+# skill-hub
+
+> Index scattered local agent-skill directories into a single searchable catalog and inject lightweight discovery instructions into `AGENTS.md` / host rules across DSH, Codex, Claude Code, Antigravity, Cursor, and OpenCode.
+
+## See Also
+
+- On-demand MCP retrieval (`~300`-token digests): https://github.com/Lee2277-t/skill-index
+- Library body: https://github.com/Lee2277-t/skill-library
+- Health checks (SARIF 2.1.0 + dashboard): https://github.com/Lee2277-t/skill-library-health
